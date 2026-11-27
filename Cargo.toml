@@ -1,0 +1,22 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/samvadam-core",
+    "crates/samvadam-web",
+    "crates/samvadam-node",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Unlicense"
+
+[workspace.dependencies]
+samvadam-core = { path = "crates/samvadam-core" }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+hex = "0.4"
+base64 = "0.22"
+sha2 = "0.10"
+zeroize = { version = "1.8", features = ["derive"] }
+thiserror = "2.0"

@@ -1,0 +1,22 @@
+[package]
+name = "samvadam-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde.workspace = true
+hex.workspace = true
+sha2.workspace = true
+zeroize.workspace = true
+thiserror.workspace = true
+
+rand = "0.8"
+x25519-dalek = { version = "2.0", features = ["static_secrets"] }
+ed25519-dalek = { version = "2.1", features = ["rand_core"] }
+chacha20poly1305 = "0.10"
+snow = "0.9"
+lz4_flex = { version = "0.11", default-features = false }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+getrandom = { version = "0.2", features = ["js"] }
