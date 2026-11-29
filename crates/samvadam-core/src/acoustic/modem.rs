@@ -8,7 +8,8 @@ pub enum AcousticProfile {
     /// Wake 780 Hz, 16 ms symbols. Fast, harmonic-safe, and resilient to room reverb.
     #[default]
     Audible,
-    /// 2-FSK in 18200-19200 Hz (17200 Hz wake tone), 16 ms symbols — discreet near-ultrasonic.
+    /// Near-ultrasonic 4-FSK (2 bits/symbol): [16100, 16600, 17100, 17600] Hz (Wake 15500 Hz),
+    /// 14 ms symbols — within standard 44.1/48 kHz phone & laptop mic/speaker passbands.
     Ultrasonic,
 }
 
@@ -21,34 +22,34 @@ pub struct AcousticConfig {
 
 impl Default for AcousticConfig {
     fn default() -> Self {
-        Self {
-            sample_rate: 48_000.0,
-            profile: AcousticProfile::Audible,
-            amplitude: 0.55,
-        }
+        Self::new(48_000.0, AcousticProfile::Audible)
     }
 }
 
 impl AcousticConfig {
     pub fn new(sample_rate: f32, profile: AcousticProfile) -> Self {
+        let amplitude = match profile {
+            AcousticProfile::Audible => 0.55,
+            AcousticProfile::Ultrasonic => 0.78,
+        };
         Self {
             sample_rate,
             profile,
-            amplitude: 0.55,
+            amplitude,
         }
     }
 
     fn wake_freq(&self) -> f32 {
         match self.profile {
             AcousticProfile::Audible => 780.0,
-            AcousticProfile::Ultrasonic => 17_200.0,
+            AcousticProfile::Ultrasonic => 15_500.0,
         }
     }
 
     fn low_tones(&self) -> &'static [f32] {
         match self.profile {
             AcousticProfile::Audible => &[1050.0, 1300.0, 1750.0, 2050.0],
-            AcousticProfile::Ultrasonic => &[18_200.0, 19_200.0],
+            AcousticProfile::Ultrasonic => &[16_100.0, 16_600.0, 17_100.0, 17_600.0],
         }
     }
 
@@ -62,24 +63,29 @@ impl AcousticConfig {
     fn bits_per_symbol(&self) -> usize {
         match self.profile {
             AcousticProfile::Audible => 4,
-            AcousticProfile::Ultrasonic => 1,
+            AcousticProfile::Ultrasonic => 2,
         }
     }
 
     fn symbol_samples(&self) -> usize {
-        ((self.sample_rate * 16.0) / 1000.0).round() as usize
+        let ms = match self.profile {
+            AcousticProfile::Audible => 16.0,
+            AcousticProfile::Ultrasonic => 14.0,
+        };
+        ((self.sample_rate * ms) / 1000.0).round() as usize
     }
 
     fn wake_symbols(&self) -> usize {
         6
     }
 
-    /// Sync pattern exercises both banks and maximizes tone transitions.
+    /// Balanced sync pattern exercising every tone twice so the receiver can calibrate channel tilt.
     fn sync_pattern(&self) -> &'static [u8] {
         match self.profile {
-            // Each nibble is `lo | (hi << 2)`
-            AcousticProfile::Audible => &[0x0, 0xF, 0x9, 0x6, 0xC, 0x3],
-            AcousticProfile::Ultrasonic => &[0, 1, 0, 1, 1, 0],
+            // Each nibble is `lo | (hi << 2)`; every lo in 0..4 and hi in 0..4 appears 2x
+            AcousticProfile::Audible => &[0x0, 0xF, 0x9, 0x6, 0xC, 0x3, 0x5, 0xA],
+            // 2-bit symbols 0..4 each appear 2x
+            AcousticProfile::Ultrasonic => &[0, 3, 1, 2, 3, 0, 2, 1],
         }
     }
 }
@@ -225,6 +231,21 @@ pub struct AcousticStats {
     pub last_event: String,
 }
 
+#[derive(Clone, Copy)]
+struct ToneEq {
+    lo: [f32; 4],
+    hi: [f32; 4],
+}
+
+impl Default for ToneEq {
+    fn default() -> Self {
+        Self {
+            lo: [1.0; 4],
+            hi: [1.0; 4],
+        }
+    }
+}
+
 enum DemodState {
     WaitWake { consecutive_hits: usize },
     WaitWakeEnd { steps_in_wake: usize },
@@ -313,7 +334,6 @@ impl AcousticDemodulator {
                             steps_in_wake: steps_in_wake + 1,
                         };
                     } else {
-                        // Generous backward margin handles early exit; forward search in align_sync handles reverb
                         let search_start = self.scan_pos.saturating_sub(sym_n * 2);
                         self.state = DemodState::CollectFrame {
                             start_offset: search_start,
@@ -330,7 +350,7 @@ impl AcousticDemodulator {
                         break;
                     }
 
-                    let Some(aligned) = self.align_sync(start_offset) else {
+                    let Some((aligned, eq)) = self.align_sync(start_offset) else {
                         self.scan_pos = start_offset + sym_n * 2;
                         self.stats.last_event = "Wake without sync".into();
                         self.state = DemodState::WaitWake {
@@ -345,8 +365,8 @@ impl AcousticDemodulator {
                     if self.buf.len() < len_syms_end {
                         break;
                     }
-                    let b0 = self.decode_byte_at(data_start);
-                    let b1 = self.decode_byte_at(data_start + syms_per_byte * sym_n);
+                    let b0 = self.decode_byte_at(data_start, &eq);
+                    let b1 = self.decode_byte_at(data_start + syms_per_byte * sym_n, &eq);
                     let (lo, e0) = hamming84_decode_nibble(b0);
                     let (hi, e1) = hamming84_decode_nibble(b1);
                     if e0 || e1 {
@@ -378,18 +398,17 @@ impl AcousticDemodulator {
                         break;
                     }
 
-                    // Decode all symbols with damped symbol-clock PLL tracking
+                    // Decode all symbols with damped symbol-clock PLL tracking + per-tone equalization
                     let mut syms = Vec::with_capacity(total_data_syms);
                     let mut cur_pos = data_start as isize;
                     let delta = (sym_n / 12).max(2) as isize;
                     for _ in 0..total_data_syms {
                         let center_off = cur_pos.max(0) as usize;
-                        let (sym, q_center) = self.decode_symbol_scored(center_off);
-                        // Check left/right timing nudge to track crystal clock drift
+                        let (sym, q_center) = self.decode_symbol_scored(center_off, &eq);
                         let left_off = (cur_pos - delta).max(0) as usize;
                         let right_off = (cur_pos + delta).max(0) as usize;
-                        let (_, q_left) = self.decode_symbol_scored(left_off);
-                        let (_, q_right) = self.decode_symbol_scored(right_off);
+                        let (_, q_left) = self.decode_symbol_scored(left_off, &eq);
+                        let (_, q_right) = self.decode_symbol_scored(right_off, &eq);
                         if q_left > q_center * 1.04 && q_left >= q_right {
                             cur_pos -= delta / 3;
                         } else if q_right > q_center * 1.04 && q_right > q_left {
@@ -469,7 +488,11 @@ impl AcousticDemodulator {
             }
         }
         let data_avg = sum / (count.max(1) as f32);
-        wake_p > 1e-8 && wake_p > data_avg * 2.2
+        let floor = match self.config.profile {
+            AcousticProfile::Audible => 1e-8,
+            AcousticProfile::Ultrasonic => 2e-9,
+        };
+        wake_p > floor && wake_p > data_avg * 2.2
     }
 
     fn center_slice(&self, offset: usize) -> &[f32] {
@@ -480,10 +503,11 @@ impl AcousticDemodulator {
         &self.buf[start..end]
     }
 
-    fn align_sync(&self, base: usize) -> Option<usize> {
+    fn align_sync(&self, base: usize) -> Option<(usize, ToneEq)> {
         let sym_n = self.config.symbol_samples();
         let sync = self.config.sync_pattern();
         let fine_step = (sym_n / 12).max(4);
+        let default_eq = ToneEq::default();
 
         let mut best_off = base;
         let mut best_score = f32::MIN;
@@ -498,7 +522,8 @@ impl AcousticDemodulator {
             let mut score = 0.0f32;
             let mut matches = 0usize;
             for (i, &expected_sym) in sync.iter().enumerate() {
-                let (decoded_sym, quality) = self.decode_symbol_scored(off + i * sym_n);
+                let (decoded_sym, quality) =
+                    self.decode_symbol_scored(off + i * sym_n, &default_eq);
                 if decoded_sym == expected_sym {
                     matches += 1;
                     score += quality;
@@ -512,14 +537,80 @@ impl AcousticDemodulator {
             off += fine_step;
         }
 
-        if best_matches >= sync.len() - 1 && best_score > (sync.len() as f32 * 0.45) {
-            Some(best_off)
+        if best_matches >= sync.len() - 2 && best_score > (sync.len() as f32 * 0.40) {
+            let eq = self.measure_tone_eq(best_off);
+            Some((best_off, eq))
         } else {
             None
         }
     }
 
-    fn decode_symbol_scored(&self, offset: usize) -> (u8, f32) {
+    fn measure_tone_eq(&self, sync_start: usize) -> ToneEq {
+        let sym_n = self.config.symbol_samples();
+        let sync = self.config.sync_pattern();
+        let sr = self.config.sample_rate;
+        let lo_tones = self.config.low_tones();
+        let hi_tones = self.config.high_tones();
+
+        let mut lo_sum = [0.0f32; 4];
+        let mut lo_cnt = [0u32; 4];
+        let mut hi_sum = [0.0f32; 4];
+        let mut hi_cnt = [0u32; 4];
+
+        for (i, &expected_sym) in sync.iter().enumerate() {
+            let slice = self.center_slice(sync_start + i * sym_n);
+            if slice.is_empty() {
+                continue;
+            }
+            let lo_idx = (expected_sym & 0x03) as usize;
+            lo_sum[lo_idx] += goertzel_power(slice, sr, lo_tones[lo_idx]);
+            lo_cnt[lo_idx] += 1;
+
+            if let Some(hi) = hi_tones {
+                let hi_idx = ((expected_sym >> 2) & 0x03) as usize;
+                hi_sum[hi_idx] += goertzel_power(slice, sr, hi[hi_idx]);
+                hi_cnt[hi_idx] += 1;
+            }
+        }
+
+        let compute_weights = |sums: [f32; 4], cnts: [u32; 4]| -> [f32; 4] {
+            let mut avgs = [0.0f32; 4];
+            let mut total = 0.0f32;
+            let mut active = 0usize;
+            for k in 0..4 {
+                if cnts[k] > 0 {
+                    avgs[k] = sums[k] / cnts[k] as f32;
+                    total += avgs[k];
+                    active += 1;
+                }
+            }
+            let mean = if active > 0 {
+                total / active as f32
+            } else {
+                0.0
+            };
+            let mut weights = [1.0f32; 4];
+            if mean > 1e-12 {
+                for k in 0..4 {
+                    if avgs[k] > mean * 0.05 {
+                        weights[k] = (mean / avgs[k]).clamp(0.25, 4.0);
+                    }
+                }
+            }
+            weights
+        };
+
+        ToneEq {
+            lo: compute_weights(lo_sum, lo_cnt),
+            hi: if hi_tones.is_some() {
+                compute_weights(hi_sum, hi_cnt)
+            } else {
+                [1.0; 4]
+            },
+        }
+    }
+
+    fn decode_symbol_scored(&self, offset: usize, eq: &ToneEq) -> (u8, f32) {
         let slice = self.center_slice(offset);
         if slice.is_empty() {
             return (0, 0.0);
@@ -531,7 +622,7 @@ impl AcousticDemodulator {
         let mut best_lo_p = -1.0f32;
         let mut sum_lo = 1e-12f32;
         for (i, &f) in lo_tones.iter().enumerate() {
-            let p = goertzel_power(slice, sr, f);
+            let p = goertzel_power(slice, sr, f) * eq.lo[i];
             sum_lo += p;
             if p > best_lo_p {
                 best_lo_p = p;
@@ -545,7 +636,7 @@ impl AcousticDemodulator {
             let mut best_hi_p = -1.0f32;
             let mut sum_hi = 1e-12f32;
             for (i, &f) in hi_tones.iter().enumerate() {
-                let p = goertzel_power(slice, sr, f);
+                let p = goertzel_power(slice, sr, f) * eq.hi[i];
                 sum_hi += p;
                 if p > best_hi_p {
                     best_hi_p = p;
@@ -559,16 +650,83 @@ impl AcousticDemodulator {
         }
     }
 
-    fn decode_byte_at(&self, offset: usize) -> u8 {
+    fn decode_byte_at(&self, offset: usize, eq: &ToneEq) -> u8 {
         let bps = self.config.bits_per_symbol();
         let syms_per_byte = 8 / bps;
         let sym_n = self.config.symbol_samples();
         let mut val = 0u8;
         for s in 0..syms_per_byte {
-            let (sym, _) = self.decode_symbol_scored(offset + s * sym_n);
+            let (sym, _) = self.decode_symbol_scored(offset + s * sym_n, eq);
             val |= sym << (s * bps);
         }
         val
+    }
+}
+
+/// Concurrent receiver listening for BOTH Audible and Ultrasonic frames so RX works regardless of TX profile.
+pub struct DualAcousticDemodulator {
+    pub audible: AcousticDemodulator,
+    pub ultrasonic: AcousticDemodulator,
+    pub last_signal_level: f32,
+}
+
+impl DualAcousticDemodulator {
+    pub fn new(sample_rate: f32) -> Self {
+        Self {
+            audible: AcousticDemodulator::new(AcousticConfig::new(
+                sample_rate,
+                AcousticProfile::Audible,
+            )),
+            ultrasonic: AcousticDemodulator::new(AcousticConfig::new(
+                sample_rate,
+                AcousticProfile::Ultrasonic,
+            )),
+            last_signal_level: 0.0,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.audible.reset();
+        self.ultrasonic.reset();
+    }
+
+    pub fn feed(&mut self, samples: &[f32]) -> Vec<Vec<u8>> {
+        let mut frames = self.audible.feed(samples);
+        frames.extend(self.ultrasonic.feed(samples));
+        self.last_signal_level = self.audible.last_signal_level;
+        frames
+    }
+
+    pub fn stats_summary(&self) -> Option<String> {
+        let a = &self.audible.stats;
+        let u = &self.ultrasonic.stats;
+        let a_any = a.wake_hits + a.sync_hits + a.frames_ok + a.crc_errors + a.fec_errors > 0;
+        let u_any = u.wake_hits + u.sync_hits + u.frames_ok + u.crc_errors + u.fec_errors > 0;
+        if !a_any && !u_any {
+            return None;
+        }
+        let mut parts = Vec::new();
+        if a_any {
+            parts.push(format!(
+                "AUD W:{} S:{} OK:{} E:{} ({})",
+                a.wake_hits,
+                a.sync_hits,
+                a.frames_ok,
+                a.crc_errors + a.fec_errors,
+                a.last_event
+            ));
+        }
+        if u_any {
+            parts.push(format!(
+                "ULT W:{} S:{} OK:{} E:{} ({})",
+                u.wake_hits,
+                u.sync_hits,
+                u.frames_ok,
+                u.crc_errors + u.fec_errors,
+                u.last_event
+            ));
+        }
+        Some(parts.join(" | "))
     }
 }
 
@@ -604,7 +762,6 @@ mod tests {
 
     #[test]
     fn audible_handles_quiet_mic_room_reverb_and_clock_drift() {
-        // Simulate a 160-byte Announce transmitted over a quiet mic, with room echoes + 0.25% clock drift!
         let tx_cfg = AcousticConfig::new(48_000.0, AcousticProfile::Audible);
         let rx_cfg = AcousticConfig::new(48_000.0, AcousticProfile::Audible);
         let modulator = AcousticModulator::new(tx_cfg);
@@ -615,7 +772,6 @@ mod tests {
             .collect();
         let pcm = modulator.modulate(&payload);
 
-        // Apply 0.25% sample-rate drift via linear resampling + 3-tap room reverb + 0.06 gain attenuation
         let drift = 1.0025f32;
         let out_len = ((pcm.len() as f32) / drift) as usize;
         let mut warped = Vec::with_capacity(out_len + 2000);
@@ -627,7 +783,6 @@ mod tests {
             let b = *pcm.get(idx + 1).unwrap_or(&0.0);
             warped.push((a + (b - a) * frac) * 0.06);
         }
-        // Add room reverb taps at 12ms (576), 24ms (1152), 36ms (1728)
         let mut echoed = warped.clone();
         for i in 0..echoed.len() {
             if i >= 576 {
@@ -657,22 +812,37 @@ mod tests {
     }
 
     #[test]
-    fn ultrasonic_loopback_works() {
-        let cfg = AcousticConfig::new(48_000.0, AcousticProfile::Ultrasonic);
-        let modulator = AcousticModulator::new(cfg.clone());
-        let mut demod = AcousticDemodulator::new(cfg);
+    fn ultrasonic_and_dual_demod_handle_quiet_rolloff_and_drift() {
+        let tx_cfg = AcousticConfig::new(48_000.0, AcousticProfile::Ultrasonic);
+        let modulator = AcousticModulator::new(tx_cfg);
+        let mut dual = DualAcousticDemodulator::new(48_000.0);
 
-        let payload = b"quiet";
-        let pcm = modulator.modulate(payload);
-        let mut stream = vec![0.0f32; 313];
-        stream.extend_from_slice(&pcm);
-        stream.extend(vec![0.0f32; 400]);
+        let payload: Vec<u8> = (0..160u8)
+            .map(|i| i.wrapping_mul(11).wrapping_add(5))
+            .collect();
+        let pcm = modulator.modulate(&payload);
+
+        // Apply 0.04x quiet mic + 1st-order low-pass rolloff + 0.2% clock drift
+        let drift = 1.002f32;
+        let out_len = ((pcm.len() as f32) / drift) as usize;
+        let mut stream = vec![0.0f32; 900];
+        let mut prev = 0.0f32;
+        for i in 0..out_len {
+            let pos = i as f32 * drift;
+            let idx = pos.floor() as usize;
+            let frac = pos - idx as f32;
+            let s = pcm[idx] + (*pcm.get(idx + 1).unwrap_or(&0.0) - pcm[idx]) * frac;
+            // Strong HF attenuation / smoothing simulation
+            prev = 0.65 * prev + 0.35 * (s * 0.04);
+            stream.push(prev);
+        }
+        stream.extend(vec![0.0f32; 800]);
 
         let mut decoded = Vec::new();
-        for chunk in stream.chunks(256) {
-            decoded.extend(demod.feed(chunk));
+        for chunk in stream.chunks(1024) {
+            decoded.extend(dual.feed(chunk));
         }
-        assert_eq!(decoded.len(), 1);
-        assert_eq!(decoded[0].as_slice(), payload);
+        assert_eq!(decoded.len(), 1, "ult stats: {:?}", dual.ultrasonic.stats);
+        assert_eq!(decoded[0], payload);
     }
 }

@@ -1,4 +1,4 @@
-const CACHE_NAME = "samvadam-pwa-v2";
+const CACHE_NAME = "samvadam-pwa-v3";
 
 self.addEventListener("install", (event) => {
   self.skipWaiting();

@@ -2,7 +2,7 @@ use crate::sdp_codec::decode_signal;
 use crate::storage::{load_or_create_identity, save_identity, wipe_storage};
 use leptos::prelude::*;
 use samvadam_core::acoustic::{
-    AcousticConfig, AcousticDemodulator, AcousticModulator, AcousticProfile,
+    AcousticConfig, AcousticModulator, AcousticProfile, DualAcousticDemodulator,
 };
 use samvadam_core::fragment::{FragmentChunk, Reassembler};
 use samvadam_core::{
@@ -93,7 +93,7 @@ fn format_clock(ts: u32) -> String {
 #[derive(Clone)]
 struct EngineHandles {
     router: Arc<Mutex<MeshRouter>>,
-    demod: Arc<Mutex<AcousticDemodulator>>,
+    demod: Arc<Mutex<DualAcousticDemodulator>>,
     sdp_reassembler: Arc<Mutex<Reassembler>>,
     known_peers: Arc<Mutex<HashSet<PeerId>>>,
     audio_profile: RwSignal<AcousticProfile>,
@@ -422,10 +422,7 @@ pub fn App() -> impl IntoView {
     #[cfg(target_arch = "wasm32")]
     ble_supported.set(js_bridge::ble_is_supported());
 
-    let demod = Arc::new(Mutex::new(AcousticDemodulator::new(AcousticConfig::new(
-        48_000.0,
-        AcousticProfile::Audible,
-    ))));
+    let demod = Arc::new(Mutex::new(DualAcousticDemodulator::new(48_000.0)));
 
     let handles = EngineHandles {
         router,
@@ -470,8 +467,7 @@ pub fn App() -> impl IntoView {
             }
             let sr = js_bridge::audio_sample_rate();
             h_mic.sample_rate.set(sr);
-            let prof = h_mic.audio_profile.get_untracked();
-            *h_mic.demod.lock().unwrap() = AcousticDemodulator::new(AcousticConfig::new(sr, prof));
+            *h_mic.demod.lock().unwrap() = DualAcousticDemodulator::new(sr);
 
             let h_samples = h_mic.clone();
             let last_ev = std::rc::Rc::new(std::cell::RefCell::new(String::new()));
@@ -481,18 +477,7 @@ pub fn App() -> impl IntoView {
                     let mut d = h_samples.demod.lock().unwrap();
                     let f = d.feed(&vec);
                     h_samples.audio_level.set(d.last_signal_level);
-                    let summary = if !d.stats.last_event.is_empty() {
-                        format!(
-                            "W:{} S:{} OK:{} E:{} · {}",
-                            d.stats.wake_hits,
-                            d.stats.sync_hits,
-                            d.stats.frames_ok,
-                            d.stats.crc_errors + d.stats.fec_errors,
-                            d.stats.last_event
-                        )
-                    } else {
-                        String::new()
-                    };
+                    let summary = d.stats_summary().unwrap_or_default();
                     let changed = !summary.is_empty() && *last_ev.borrow() != summary;
                     if changed {
                         *last_ev.borrow_mut() = summary.clone();
@@ -538,13 +523,13 @@ pub fn App() -> impl IntoView {
             AcousticProfile::Ultrasonic => AcousticProfile::Audible,
         };
         h_prof.audio_profile.set(next);
-        let sr = h_prof.sample_rate.get_untracked();
-        *h_prof.demod.lock().unwrap() = AcousticDemodulator::new(AcousticConfig::new(sr, next));
         let label = match next {
             AcousticProfile::Audible => "Audible 4x4 MFSK (1.05-3.7 kHz)",
-            AcousticProfile::Ultrasonic => "Ultrasonic 2-FSK (18.2-19.2 kHz)",
+            AcousticProfile::Ultrasonic => "Ultrasonic 4-FSK (16.1-17.6 kHz)",
         };
-        h_prof.push_system(format!("Audio modem profile -> {label}"));
+        h_prof.push_system(format!(
+            "TX audio profile -> {label} (RX auto-listens to both Audible & Ultrasonic)"
+        ));
     };
 
     let trigger_announce = move |_| {
@@ -1062,8 +1047,8 @@ pub fn App() -> impl IntoView {
                             </button>
                             <button class="btn" on:click=toggle_audio_profile>
                                 {move || match audio_profile.get() {
-                                    AcousticProfile::Audible => "Tone: Audible",
-                                    AcousticProfile::Ultrasonic => "Tone: Ultrasonic",
+                                    AcousticProfile::Audible => "TX: Audible",
+                                    AcousticProfile::Ultrasonic => "TX: Ultrasonic",
                                 }}
                             </button>
                             <div class="meter">

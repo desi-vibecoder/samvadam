@@ -40,7 +40,7 @@ mod wasm {
       try {
         const ctx = ensureAudioCtx();
         if (state.micStream) {
-          onStatus("Mic active @ " + ctx.sampleRate + " Hz");
+          onStatus("Listening @ " + ctx.sampleRate + " Hz (AUD+ULT)");
           return true;
         }
         const stream = await navigator.mediaDevices.getUserMedia({
@@ -64,7 +64,7 @@ mod wasm {
         proc.connect(muteGain);
         muteGain.connect(ctx.destination);
         state.processor = proc;
-        onStatus("Listening @ " + ctx.sampleRate + " Hz");
+        onStatus("Listening @ " + ctx.sampleRate + " Hz (AUD+ULT)");
         return true;
       } catch (e) {
         onStatus("Mic error: " + (e && e.message ? e.message : String(e)));

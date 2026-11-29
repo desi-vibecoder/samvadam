@@ -237,7 +237,7 @@ html, body {
   border: 1px solid rgba(56, 189, 248, 0.28);
   border-radius: 6px;
   padding: 3px 8px;
-  max-width: 260px;
+  max-width: 420px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
