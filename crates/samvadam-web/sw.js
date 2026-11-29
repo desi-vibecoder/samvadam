@@ -1,4 +1,4 @@
-const CACHE_NAME = "samvadam-pwa-v1";
+const CACHE_NAME = "samvadam-pwa-v2";
 
 self.addEventListener("install", (event) => {
   self.skipWaiting();
@@ -23,19 +23,20 @@ self.addEventListener("fetch", (event) => {
   const url = new URL(req.url);
   if (url.origin !== self.location.origin) return;
 
-  // Stale-while-revalidate for static WASM/JS/CSS/HTML so offline hotspot boot always works
+  // Network-first with cache fallback so deployed updates take effect immediately while offline hotspot boot still works
   event.respondWith(
     caches.open(CACHE_NAME).then(async (cache) => {
-      const cached = await cache.match(req);
-      const networkFetch = fetch(req)
-        .then((resp) => {
-          if (resp && resp.ok) {
-            cache.put(req, resp.clone());
-          }
-          return resp;
-        })
-        .catch(() => cached);
-      return cached || networkFetch;
+      try {
+        const resp = await fetch(req);
+        if (resp && resp.ok) {
+          cache.put(req, resp.clone());
+        }
+        return resp;
+      } catch (_) {
+        const cached = await cache.match(req);
+        if (cached) return cached;
+        throw _;
+      }
     })
   );
 });

@@ -40,7 +40,7 @@ mod wasm {
       try {
         const ctx = ensureAudioCtx();
         if (state.micStream) {
-          onStatus("Mic already active (" + ctx.sampleRate + " Hz)");
+          onStatus("Mic active @ " + ctx.sampleRate + " Hz");
           return true;
         }
         const stream = await navigator.mediaDevices.getUserMedia({
@@ -52,7 +52,7 @@ mod wasm {
         });
         state.micStream = stream;
         state.micSource = ctx.createMediaStreamSource(stream);
-        const proc = ctx.createScriptProcessor(2048, 1, 1);
+        const proc = ctx.createScriptProcessor(1024, 1, 1);
         proc.onaudioprocess = (ev) => {
           if (performance.now() < state.txUntilMs) return;
           const ch = ev.inputBuffer.getChannelData(0);
@@ -64,7 +64,7 @@ mod wasm {
         proc.connect(muteGain);
         muteGain.connect(ctx.destination);
         state.processor = proc;
-        onStatus("Mic listening @ " + ctx.sampleRate + " Hz");
+        onStatus("Listening @ " + ctx.sampleRate + " Hz");
         return true;
       } catch (e) {
         onStatus("Mic error: " + (e && e.message ? e.message : String(e)));
@@ -96,7 +96,7 @@ mod wasm {
       src.buffer = buf;
       src.connect(ctx.destination);
       const durationMs = (samples.length / sr) * 1000;
-      state.txUntilMs = performance.now() + durationMs + 140;
+      state.txUntilMs = performance.now() + durationMs + 220;
       src.start();
     }
 

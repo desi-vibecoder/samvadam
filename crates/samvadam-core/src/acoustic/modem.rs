@@ -4,10 +4,11 @@ use std::f32::consts::PI;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum AcousticProfile {
-    /// 4-FSK in 1300-2650 Hz (850 Hz wake tone) — best speaker/mic reliability.
+    /// Dual-bank 4x4 MFSK (4 bits/symbol): Low [1050,1300,1750,2050] + High [2450,2850,3300,3700] Hz,
+    /// Wake 780 Hz, 16 ms symbols. Fast, harmonic-safe, and resilient to room reverb.
     #[default]
     Audible,
-    /// 2-FSK in 18200-19200 Hz (17200 Hz wake tone) — discreet near-ultrasonic.
+    /// 2-FSK in 18200-19200 Hz (17200 Hz wake tone), 16 ms symbols — discreet near-ultrasonic.
     Ultrasonic,
 }
 
@@ -23,7 +24,7 @@ impl Default for AcousticConfig {
         Self {
             sample_rate: 48_000.0,
             profile: AcousticProfile::Audible,
-            amplitude: 0.45,
+            amplitude: 0.55,
         }
     }
 }
@@ -33,46 +34,51 @@ impl AcousticConfig {
         Self {
             sample_rate,
             profile,
-            amplitude: 0.45,
+            amplitude: 0.55,
         }
     }
 
     fn wake_freq(&self) -> f32 {
         match self.profile {
-            AcousticProfile::Audible => 850.0,
+            AcousticProfile::Audible => 780.0,
             AcousticProfile::Ultrasonic => 17_200.0,
         }
     }
 
-    fn tones(&self) -> &'static [f32] {
+    fn low_tones(&self) -> &'static [f32] {
         match self.profile {
-            AcousticProfile::Audible => &[1300.0, 1750.0, 2200.0, 2650.0],
+            AcousticProfile::Audible => &[1050.0, 1300.0, 1750.0, 2050.0],
             AcousticProfile::Ultrasonic => &[18_200.0, 19_200.0],
+        }
+    }
+
+    fn high_tones(&self) -> Option<&'static [f32]> {
+        match self.profile {
+            AcousticProfile::Audible => Some(&[2450.0, 2850.0, 3300.0, 3700.0]),
+            AcousticProfile::Ultrasonic => None,
         }
     }
 
     fn bits_per_symbol(&self) -> usize {
         match self.profile {
-            AcousticProfile::Audible => 2,
+            AcousticProfile::Audible => 4,
             AcousticProfile::Ultrasonic => 1,
         }
     }
 
     fn symbol_samples(&self) -> usize {
-        let ms = match self.profile {
-            AcousticProfile::Audible => 10.0,
-            AcousticProfile::Ultrasonic => 14.0,
-        };
-        ((self.sample_rate * ms) / 1000.0).round() as usize
+        ((self.sample_rate * 16.0) / 1000.0).round() as usize
     }
 
     fn wake_symbols(&self) -> usize {
         6
     }
 
+    /// Sync pattern exercises both banks and maximizes tone transitions.
     fn sync_pattern(&self) -> &'static [u8] {
         match self.profile {
-            AcousticProfile::Audible => &[0, 3, 1, 2, 0, 3],
+            // Each nibble is `lo | (hi << 2)`
+            AcousticProfile::Audible => &[0x0, 0xF, 0x9, 0x6, 0xC, 0x3],
             AcousticProfile::Ultrasonic => &[0, 1, 0, 1, 1, 0],
         }
     }
@@ -106,7 +112,7 @@ impl AcousticModulator {
         Self { config }
     }
 
-    /// Modulates up to 240 raw bytes into CPFSK float PCM samples in [-1.0, 1.0].
+    /// Modulates up to 240 raw bytes into continuous-phase FSK float PCM samples in [-1.0, 1.0].
     pub fn modulate(&self, data: &[u8]) -> Vec<f32> {
         let len = data.len().min(240);
         let payload = &data[..len];
@@ -122,11 +128,8 @@ impl AcousticModulator {
         let mask = (1u8 << bps) - 1;
         let syms_per_byte = 8 / bps;
 
-        let mut symbols = Vec::with_capacity(
-            self.config.wake_symbols()
-                + self.config.sync_pattern().len()
-                + fec.len() * syms_per_byte,
-        );
+        let mut symbols =
+            Vec::with_capacity(self.config.sync_pattern().len() + fec.len() * syms_per_byte);
         symbols.extend_from_slice(self.config.sync_pattern());
         for byte in fec {
             for s in 0..syms_per_byte {
@@ -138,49 +141,88 @@ impl AcousticModulator {
         let sym_n = self.config.symbol_samples();
         let wake_n = self.config.wake_symbols() * sym_n;
         let lead_silence = sym_n * 2;
-        let tail_silence = sym_n * 2;
+        let tail_silence = sym_n * 3;
         let total = lead_silence + wake_n + symbols.len() * sym_n + tail_silence;
         let mut out = vec![0.0f32; total];
 
-        let mut phase = 0.0f32;
         let sr = self.config.sample_rate;
         let amp = self.config.amplitude;
-        let ramp = (sym_n / 3).max(8);
+        let ramp = (sym_n / 4).max(8);
 
-        let wake_freq = self.config.wake_freq();
-        let wake_inc = 2.0 * PI * wake_freq / sr;
+        // Wake burst
+        let mut phase_wake = 0.0f32;
+        let wake_inc = 2.0 * PI * self.config.wake_freq() / sr;
         for i in 0..wake_n {
             let env = if i < ramp {
                 0.5 * (1.0 - (PI * i as f32 / ramp as f32).cos())
+            } else if i + ramp >= wake_n {
+                let rem = wake_n - i;
+                0.5 * (1.0 - (PI * rem as f32 / ramp as f32).cos())
             } else {
                 1.0
             };
-            out[lead_silence + i] = env * amp * phase.sin();
-            phase = (phase + wake_inc) % (2.0 * PI);
+            out[lead_silence + i] = env * amp * phase_wake.sin();
+            phase_wake = (phase_wake + wake_inc) % (2.0 * PI);
         }
 
-        let tones = self.config.tones();
+        // Data symbols (continuous-phase per bank)
+        let low_tones = self.config.low_tones();
+        let high_tones = self.config.high_tones();
+        let mut phase_lo = 0.0f32;
+        let mut phase_hi = 0.0f32;
         let mut cursor = lead_silence + wake_n;
         let data_total = symbols.len() * sym_n;
+
         for (idx, &sym) in symbols.iter().enumerate() {
-            let freq = tones[sym as usize % tones.len()];
-            let inc = 2.0 * PI * freq / sr;
+            let (inc_lo, inc_hi) = if let Some(hi) = high_tones {
+                let lo_idx = (sym & 0x03) as usize;
+                let hi_idx = ((sym >> 2) & 0x03) as usize;
+                (
+                    2.0 * PI * low_tones[lo_idx] / sr,
+                    Some(2.0 * PI * hi[hi_idx] / sr),
+                )
+            } else {
+                (
+                    2.0 * PI * low_tones[sym as usize % low_tones.len()] / sr,
+                    None,
+                )
+            };
+
             for j in 0..sym_n {
                 let global_i = idx * sym_n + j;
-                let env = if global_i + ramp >= data_total {
+                let env = if global_i < ramp {
+                    0.5 * (1.0 - (PI * global_i as f32 / ramp as f32).cos())
+                } else if global_i + ramp >= data_total {
                     let rem = data_total - global_i;
                     0.5 * (1.0 - (PI * rem as f32 / ramp as f32).cos())
                 } else {
                     1.0
                 };
-                out[cursor + j] = env * amp * phase.sin();
-                phase = (phase + inc) % (2.0 * PI);
+                let sample = if let Some(hi_step) = inc_hi {
+                    let s = 0.5 * (phase_lo.sin() + phase_hi.sin());
+                    phase_hi = (phase_hi + hi_step) % (2.0 * PI);
+                    s
+                } else {
+                    phase_lo.sin()
+                };
+                out[cursor + j] = env * amp * sample;
+                phase_lo = (phase_lo + inc_lo) % (2.0 * PI);
             }
             cursor += sym_n;
         }
 
         out
     }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct AcousticStats {
+    pub wake_hits: u32,
+    pub sync_hits: u32,
+    pub frames_ok: u32,
+    pub crc_errors: u32,
+    pub fec_errors: u32,
+    pub last_event: String,
 }
 
 enum DemodState {
@@ -195,18 +237,20 @@ pub struct AcousticDemodulator {
     scan_pos: usize,
     state: DemodState,
     pub last_signal_level: f32,
+    pub stats: AcousticStats,
 }
 
 impl AcousticDemodulator {
     pub fn new(config: AcousticConfig) -> Self {
         Self {
             config,
-            buf: Vec::with_capacity(48_000 * 4),
+            buf: Vec::with_capacity(48_000 * 8),
             scan_pos: 0,
             state: DemodState::WaitWake {
                 consecutive_hits: 0,
             },
             last_signal_level: 0.0,
+            stats: AcousticStats::default(),
         }
     }
 
@@ -223,7 +267,7 @@ impl AcousticDemodulator {
             return Vec::new();
         }
         let rms = (samples.iter().map(|s| s * s).sum::<f32>() / samples.len() as f32).sqrt();
-        self.last_signal_level = (rms * 4.0).clamp(0.0, 1.0);
+        self.last_signal_level = (rms * 5.0).clamp(0.0, 1.0);
 
         self.buf.extend_from_slice(samples);
         let mut frames = Vec::new();
@@ -241,6 +285,8 @@ impl AcousticDemodulator {
                         let hits = consecutive_hits + 1;
                         self.scan_pos += step;
                         if hits >= 4 {
+                            self.stats.wake_hits += 1;
+                            self.stats.last_event = "Wake tone detected".into();
                             self.state = DemodState::WaitWakeEnd {
                                 steps_in_wake: hits,
                             };
@@ -261,13 +307,14 @@ impl AcousticDemodulator {
                         break;
                     }
                     let slice = &self.buf[self.scan_pos..self.scan_pos + sym_n];
-                    if self.is_wake_present(slice) && steps_in_wake < 40 {
+                    if self.is_wake_present(slice) && steps_in_wake < 45 {
                         self.scan_pos += step;
                         self.state = DemodState::WaitWakeEnd {
                             steps_in_wake: steps_in_wake + 1,
                         };
                     } else {
-                        let search_start = self.scan_pos.saturating_sub(sym_n / 2);
+                        // Generous backward margin handles early exit; forward search in align_sync handles reverb
+                        let search_start = self.scan_pos.saturating_sub(sym_n * 2);
                         self.state = DemodState::CollectFrame {
                             start_offset: search_start,
                         };
@@ -277,30 +324,35 @@ impl AcousticDemodulator {
                     let sync_len = self.config.sync_pattern().len();
                     let bps = self.config.bits_per_symbol();
                     let syms_per_byte = 8 / bps;
-                    let min_samples = start_offset + (sync_len + syms_per_byte * 2 + 2) * sym_n;
+                    // Wait until full sync search window + 2 length FEC bytes are buffered
+                    let min_samples = start_offset + (sync_len + syms_per_byte * 2 + 6) * sym_n;
                     if self.buf.len() < min_samples {
                         break;
                     }
 
                     let Some(aligned) = self.align_sync(start_offset) else {
-                        self.scan_pos = start_offset + sym_n;
+                        self.scan_pos = start_offset + sym_n * 2;
+                        self.stats.last_event = "Wake without sync".into();
                         self.state = DemodState::WaitWake {
                             consecutive_hits: 0,
                         };
                         continue;
                     };
 
+                    self.stats.sync_hits += 1;
                     let data_start = aligned + sync_len * sym_n;
                     let len_syms_end = data_start + 2 * syms_per_byte * sym_n;
                     if self.buf.len() < len_syms_end {
                         break;
                     }
-                    let b0 = self.decode_byte(data_start);
-                    let b1 = self.decode_byte(data_start + syms_per_byte * sym_n);
+                    let b0 = self.decode_byte_at(data_start);
+                    let b1 = self.decode_byte_at(data_start + syms_per_byte * sym_n);
                     let (lo, e0) = hamming84_decode_nibble(b0);
                     let (hi, e1) = hamming84_decode_nibble(b1);
                     if e0 || e1 {
-                        self.scan_pos = start_offset + sym_n;
+                        self.stats.fec_errors += 1;
+                        self.stats.last_event = "Header FEC error".into();
+                        self.scan_pos = data_start + sym_n;
                         self.state = DemodState::WaitWake {
                             consecutive_hits: 0,
                         };
@@ -308,7 +360,9 @@ impl AcousticDemodulator {
                     }
                     let payload_len = (lo | (hi << 4)) as usize;
                     if payload_len == 0 || payload_len > 240 {
-                        self.scan_pos = start_offset + sym_n;
+                        self.stats.fec_errors += 1;
+                        self.stats.last_event = format!("Invalid len {payload_len}");
+                        self.scan_pos = data_start + sym_n;
                         self.state = DemodState::WaitWake {
                             consecutive_hits: 0,
                         };
@@ -317,15 +371,41 @@ impl AcousticDemodulator {
 
                     let total_raw_bytes = 1 + payload_len + 2;
                     let total_fec_bytes = total_raw_bytes * 2;
-                    let frame_end = data_start + total_fec_bytes * syms_per_byte * sym_n;
-                    if self.buf.len() < frame_end {
+                    let total_data_syms = total_fec_bytes * syms_per_byte;
+                    let margin = sym_n / 2;
+                    let frame_end_needed = data_start + total_data_syms * sym_n + margin;
+                    if self.buf.len() < frame_end_needed {
                         break;
                     }
 
+                    // Decode all symbols with damped symbol-clock PLL tracking
+                    let mut syms = Vec::with_capacity(total_data_syms);
+                    let mut cur_pos = data_start as isize;
+                    let delta = (sym_n / 12).max(2) as isize;
+                    for _ in 0..total_data_syms {
+                        let center_off = cur_pos.max(0) as usize;
+                        let (sym, q_center) = self.decode_symbol_scored(center_off);
+                        // Check left/right timing nudge to track crystal clock drift
+                        let left_off = (cur_pos - delta).max(0) as usize;
+                        let right_off = (cur_pos + delta).max(0) as usize;
+                        let (_, q_left) = self.decode_symbol_scored(left_off);
+                        let (_, q_right) = self.decode_symbol_scored(right_off);
+                        if q_left > q_center * 1.04 && q_left >= q_right {
+                            cur_pos -= delta / 3;
+                        } else if q_right > q_center * 1.04 && q_right > q_left {
+                            cur_pos += delta / 3;
+                        }
+                        syms.push(sym);
+                        cur_pos += sym_n as isize;
+                    }
+
                     let mut fec_bytes = Vec::with_capacity(total_fec_bytes);
-                    for i in 0..total_fec_bytes {
-                        let off = data_start + i * syms_per_byte * sym_n;
-                        fec_bytes.push(self.decode_byte(off));
+                    for chunk in syms.chunks_exact(syms_per_byte) {
+                        let mut val = 0u8;
+                        for (s_idx, &sym) in chunk.iter().enumerate() {
+                            val |= sym << (s_idx * bps);
+                        }
+                        fec_bytes.push(val);
                     }
 
                     if let Some(decoded) = decode_bytes_fec(&fec_bytes) {
@@ -336,12 +416,20 @@ impl AcousticDemodulator {
                                 decoded[2 + payload_len],
                             ]);
                             if crc16(payload) == got_crc {
+                                self.stats.frames_ok += 1;
+                                self.stats.last_event = format!("RX {payload_len}B OK");
                                 frames.push(payload.to_vec());
+                            } else {
+                                self.stats.crc_errors += 1;
+                                self.stats.last_event = format!("CRC mismatch ({payload_len}B)");
                             }
                         }
+                    } else {
+                        self.stats.fec_errors += 1;
+                        self.stats.last_event = format!("FEC double-bit error ({payload_len}B)");
                     }
 
-                    self.scan_pos = frame_end;
+                    self.scan_pos = (cur_pos.max(0) as usize).min(self.buf.len());
                     self.state = DemodState::WaitWake {
                         consecutive_hits: 0,
                     };
@@ -367,27 +455,41 @@ impl AcousticDemodulator {
     fn is_wake_present(&self, slice: &[f32]) -> bool {
         let sr = self.config.sample_rate;
         let wake_p = goertzel_power(slice, sr, self.config.wake_freq());
-        let data_avg: f32 = self
-            .config
-            .tones()
-            .iter()
-            .map(|&f| goertzel_power(slice, sr, f))
-            .sum::<f32>()
-            / self.config.tones().len() as f32;
-        wake_p > 1e-5 && wake_p > data_avg * 2.8
+        let lo = self.config.low_tones();
+        let mut sum = 0.0f32;
+        let mut count = 0usize;
+        for &f in lo {
+            sum += goertzel_power(slice, sr, f);
+            count += 1;
+        }
+        if let Some(hi) = self.config.high_tones() {
+            for &f in hi {
+                sum += goertzel_power(slice, sr, f);
+                count += 1;
+            }
+        }
+        let data_avg = sum / (count.max(1) as f32);
+        wake_p > 1e-8 && wake_p > data_avg * 2.2
+    }
+
+    fn center_slice(&self, offset: usize) -> &[f32] {
+        let sym_n = self.config.symbol_samples();
+        let guard = (sym_n * 18) / 100;
+        let start = (offset + guard).min(self.buf.len());
+        let end = (offset + sym_n.saturating_sub(guard)).min(self.buf.len());
+        &self.buf[start..end]
     }
 
     fn align_sync(&self, base: usize) -> Option<usize> {
         let sym_n = self.config.symbol_samples();
         let sync = self.config.sync_pattern();
-        let tones = self.config.tones();
-        let sr = self.config.sample_rate;
-        let fine_step = (sym_n / 10).max(4);
+        let fine_step = (sym_n / 12).max(4);
 
         let mut best_off = base;
         let mut best_score = f32::MIN;
+        let mut best_matches = 0usize;
 
-        let max_search = base + sym_n * 2;
+        let max_search = base + sym_n * 6;
         let mut off = base;
         while off <= max_search {
             if off + sync.len() * sym_n > self.buf.len() {
@@ -396,62 +498,74 @@ impl AcousticDemodulator {
             let mut score = 0.0f32;
             let mut matches = 0usize;
             for (i, &expected_sym) in sync.iter().enumerate() {
-                let s = &self.buf[off + i * sym_n..off + (i + 1) * sym_n];
-                let mut best_t = 0usize;
-                let mut best_p = -1.0f32;
-                let mut sum_p = 1e-9f32;
-                for (ti, &f) in tones.iter().enumerate() {
-                    let p = goertzel_power(s, sr, f);
-                    sum_p += p;
-                    if p > best_p {
-                        best_p = p;
-                        best_t = ti;
-                    }
-                }
-                if best_t == expected_sym as usize {
+                let (decoded_sym, quality) = self.decode_symbol_scored(off + i * sym_n);
+                if decoded_sym == expected_sym {
                     matches += 1;
+                    score += quality;
                 }
-                let exp_p = goertzel_power(s, sr, tones[expected_sym as usize]);
-                score += exp_p / sum_p;
             }
-            if matches >= sync.len() - 1 && score > best_score {
+            if score > best_score {
                 best_score = score;
                 best_off = off;
+                best_matches = matches;
             }
             off += fine_step;
         }
 
-        if best_score > (sync.len() as f32 * 0.45) {
+        if best_matches >= sync.len() - 1 && best_score > (sync.len() as f32 * 0.45) {
             Some(best_off)
         } else {
             None
         }
     }
 
-    fn decode_symbol(&self, offset: usize) -> u8 {
-        let sym_n = self.config.symbol_samples();
-        let slice = &self.buf[offset..offset + sym_n];
-        let tones = self.config.tones();
+    fn decode_symbol_scored(&self, offset: usize) -> (u8, f32) {
+        let slice = self.center_slice(offset);
+        if slice.is_empty() {
+            return (0, 0.0);
+        }
         let sr = self.config.sample_rate;
-        let mut best_sym = 0u8;
-        let mut best_p = -1.0f32;
-        for (i, &f) in tones.iter().enumerate() {
+        let lo_tones = self.config.low_tones();
+
+        let mut best_lo = 0u8;
+        let mut best_lo_p = -1.0f32;
+        let mut sum_lo = 1e-12f32;
+        for (i, &f) in lo_tones.iter().enumerate() {
             let p = goertzel_power(slice, sr, f);
-            if p > best_p {
-                best_p = p;
-                best_sym = i as u8;
+            sum_lo += p;
+            if p > best_lo_p {
+                best_lo_p = p;
+                best_lo = i as u8;
             }
         }
-        best_sym
+        let q_lo = best_lo_p / sum_lo;
+
+        if let Some(hi_tones) = self.config.high_tones() {
+            let mut best_hi = 0u8;
+            let mut best_hi_p = -1.0f32;
+            let mut sum_hi = 1e-12f32;
+            for (i, &f) in hi_tones.iter().enumerate() {
+                let p = goertzel_power(slice, sr, f);
+                sum_hi += p;
+                if p > best_hi_p {
+                    best_hi_p = p;
+                    best_hi = i as u8;
+                }
+            }
+            let q_hi = best_hi_p / sum_hi;
+            (best_lo | (best_hi << 2), 0.5 * (q_lo + q_hi))
+        } else {
+            (best_lo, q_lo)
+        }
     }
 
-    fn decode_byte(&self, offset: usize) -> u8 {
+    fn decode_byte_at(&self, offset: usize) -> u8 {
         let bps = self.config.bits_per_symbol();
         let syms_per_byte = 8 / bps;
         let sym_n = self.config.symbol_samples();
         let mut val = 0u8;
         for s in 0..syms_per_byte {
-            let sym = self.decode_symbol(offset + s * sym_n);
+            let (sym, _) = self.decode_symbol_scored(offset + s * sym_n);
             val |= sym << (s * bps);
         }
         val
@@ -486,6 +600,60 @@ mod tests {
         }
         assert_eq!(decoded.len(), 1);
         assert_eq!(decoded[0].as_slice(), payload);
+    }
+
+    #[test]
+    fn audible_handles_quiet_mic_room_reverb_and_clock_drift() {
+        // Simulate a 160-byte Announce transmitted over a quiet mic, with room echoes + 0.25% clock drift!
+        let tx_cfg = AcousticConfig::new(48_000.0, AcousticProfile::Audible);
+        let rx_cfg = AcousticConfig::new(48_000.0, AcousticProfile::Audible);
+        let modulator = AcousticModulator::new(tx_cfg);
+        let mut demod = AcousticDemodulator::new(rx_cfg);
+
+        let payload: Vec<u8> = (0..160u8)
+            .map(|i| i.wrapping_mul(7).wrapping_add(3))
+            .collect();
+        let pcm = modulator.modulate(&payload);
+
+        // Apply 0.25% sample-rate drift via linear resampling + 3-tap room reverb + 0.06 gain attenuation
+        let drift = 1.0025f32;
+        let out_len = ((pcm.len() as f32) / drift) as usize;
+        let mut warped = Vec::with_capacity(out_len + 2000);
+        for i in 0..out_len {
+            let pos = i as f32 * drift;
+            let idx = pos.floor() as usize;
+            let frac = pos - idx as f32;
+            let a = pcm[idx];
+            let b = *pcm.get(idx + 1).unwrap_or(&0.0);
+            warped.push((a + (b - a) * frac) * 0.06);
+        }
+        // Add room reverb taps at 12ms (576), 24ms (1152), 36ms (1728)
+        let mut echoed = warped.clone();
+        for i in 0..echoed.len() {
+            if i >= 576 {
+                echoed[i] += warped[i - 576] * 0.35;
+            }
+            if i >= 1152 {
+                echoed[i] += warped[i - 1152] * 0.20;
+            }
+            if i >= 1728 {
+                echoed[i] += warped[i - 1728] * 0.10;
+            }
+        }
+        let mut rng = rand::thread_rng();
+        let mut stream = vec![0.0f32; 1234];
+        stream.extend(echoed);
+        stream.extend(vec![0.0f32; 1000]);
+        for s in &mut stream {
+            *s += rng.gen_range(-0.002f32..0.002f32);
+        }
+
+        let mut decoded = Vec::new();
+        for chunk in stream.chunks(2048) {
+            decoded.extend(demod.feed(chunk));
+        }
+        assert_eq!(decoded.len(), 1, "stats: {:?}", demod.stats);
+        assert_eq!(decoded[0], payload);
     }
 
     #[test]

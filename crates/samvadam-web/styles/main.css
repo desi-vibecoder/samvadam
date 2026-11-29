@@ -229,6 +229,20 @@ html, body {
   transition: width 0.08s linear;
 }
 
+.sound-stat {
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--sound);
+  background: rgba(56, 189, 248, 0.08);
+  border: 1px solid rgba(56, 189, 248, 0.28);
+  border-radius: 6px;
+  padding: 3px 8px;
+  max-width: 260px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .messages {
   flex: 1;
   overflow-y: auto;
@@ -340,5 +354,8 @@ html, body {
     border-bottom: 1px solid var(--border);
     flex-direction: row;
     overflow-x: auto;
+  }
+  .sound-stat {
+    max-width: 100%;
   }
 }

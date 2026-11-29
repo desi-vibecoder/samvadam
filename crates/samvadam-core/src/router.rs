@@ -755,6 +755,9 @@ impl MeshRouter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::acoustic::{
+        AcousticConfig, AcousticDemodulator, AcousticModulator, AcousticProfile,
+    };
 
     #[test]
     fn three_node_multihop_mesh_and_e2ee_pm() {
@@ -770,7 +773,7 @@ mod tests {
         carol.set_transport_available(TransportKind::Wifi, true);
         carol.set_mode(TransportMode::WifiOnly);
 
-        // 1. Alice announces on Sound (auto-fragmented for Sound MTU) -> Bob -> relays to Carol on Wifi
+        // 1. Alice announces on Sound -> Bob -> relays to Carol on Wifi
         let a_ann = alice.send_announce(100);
         assert!(!a_ann.is_empty());
         assert!(a_ann.iter().all(|f| f.transport == TransportKind::Sound));
@@ -813,5 +816,80 @@ mod tests {
             }
         }
         assert!(alice_got_msg);
+    }
+
+    #[test]
+    fn sound_announce_and_chat_end_to_end_over_reverberant_channel() {
+        let mut alice = MeshRouter::new(Identity::generate("alice"));
+        alice.set_mode(TransportMode::SoundOnly);
+        let mut bob = MeshRouter::new(Identity::generate("bob"));
+        bob.set_mode(TransportMode::SoundOnly);
+
+        let ann_frames = alice.send_announce(200);
+        assert_eq!(ann_frames.len(), 1, "Announce should fit in 1 Sound frame");
+        let chat_frames = alice.send_public(205, "#mesh", "hello via speaker and mic!");
+        assert_eq!(chat_frames.len(), 1);
+
+        let tx_mod =
+            AcousticModulator::new(AcousticConfig::new(48_000.0, AcousticProfile::Audible));
+        let mut rx_demod =
+            AcousticDemodulator::new(AcousticConfig::new(48_000.0, AcousticProfile::Audible));
+
+        let mut pcm = vec![0.0f32; 1500];
+        pcm.extend(tx_mod.modulate(&ann_frames[0].bytes));
+        pcm.extend(vec![0.0f32; 4000]);
+        pcm.extend(tx_mod.modulate(&chat_frames[0].bytes));
+        pcm.extend(vec![0.0f32; 2000]);
+
+        // Apply 0.08x quiet-mic attenuation + 2-tap room echo + 0.2% sample-rate drift
+        let drift = 1.002f32;
+        let n_out = ((pcm.len() as f32) / drift) as usize;
+        let mut channel = Vec::with_capacity(n_out);
+        for i in 0..n_out {
+            let pos = i as f32 * drift;
+            let idx = pos.floor() as usize;
+            let frac = pos - idx as f32;
+            let s = pcm[idx] + (*pcm.get(idx + 1).unwrap_or(&0.0) - pcm[idx]) * frac;
+            channel.push(s * 0.08);
+        }
+        let dry = channel.clone();
+        for i in 0..channel.len() {
+            if i >= 576 {
+                channel[i] += dry[i - 576] * 0.30;
+            }
+            if i >= 1152 {
+                channel[i] += dry[i - 1152] * 0.15;
+            }
+        }
+
+        let mut discovered_alice = false;
+        let mut got_chat = false;
+        for chunk in channel.chunks(1024) {
+            for frame_bytes in rx_demod.feed(chunk) {
+                let outcome = bob.on_incoming_bytes(210, TransportKind::Sound, None, &frame_bytes);
+                for ev in outcome.events {
+                    match ev {
+                        RouterEvent::PeerUpdated(p) if p.peer_id == alice.identity.peer_id => {
+                            assert_eq!(p.nick, "alice");
+                            discovered_alice = true;
+                        }
+                        RouterEvent::ChannelMessage {
+                            text,
+                            verified,
+                            transport,
+                            ..
+                        } => {
+                            assert_eq!(text, "hello via speaker and mic!");
+                            assert!(verified);
+                            assert_eq!(transport, TransportKind::Sound);
+                            got_chat = true;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        assert!(discovered_alice, "stats: {:?}", rx_demod.stats);
+        assert!(got_chat, "stats: {:?}", rx_demod.stats);
     }
 }

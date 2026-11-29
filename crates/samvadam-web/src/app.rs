@@ -9,6 +9,7 @@ use samvadam_core::{
     parse_input, IrcCommand, MeshRouter, OutboundFrame, PeerId, PeerInfo, RouterEvent,
     TransportKind, TransportMode, HELP_TEXT,
 };
+use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
 #[cfg(target_arch = "wasm32")]
@@ -94,6 +95,7 @@ struct EngineHandles {
     router: Arc<Mutex<MeshRouter>>,
     demod: Arc<Mutex<AcousticDemodulator>>,
     sdp_reassembler: Arc<Mutex<Reassembler>>,
+    known_peers: Arc<Mutex<HashSet<PeerId>>>,
     audio_profile: RwSignal<AcousticProfile>,
     sample_rate: RwSignal<f32>,
     messages: RwSignal<Vec<UiMessage>>,
@@ -154,7 +156,21 @@ impl EngineHandles {
     fn apply_outcome(&self, outcome: samvadam_core::RouterOutcome) {
         for ev in outcome.events {
             match ev {
-                RouterEvent::PeerUpdated(_) => self.sync_peers(),
+                RouterEvent::PeerUpdated(peer) => {
+                    let is_new = self.known_peers.lock().unwrap().insert(peer.peer_id);
+                    self.sync_peers();
+                    if is_new {
+                        let via: Vec<&str> =
+                            peer.transports_seen.iter().map(|t| t.short_tag()).collect();
+                        self.push_system(format!(
+                            "Discovered peer {}@{} via [{}] ({} hops)",
+                            peer.nick,
+                            peer.peer_id.short_hex(),
+                            via.join(","),
+                            peer.hops
+                        ));
+                    }
+                }
                 RouterEvent::ChannelMessage {
                     from,
                     nick,
@@ -228,13 +244,23 @@ impl EngineHandles {
             return;
         }
         let mut sound_pcm: Vec<f32> = Vec::new();
+        let mut sound_bytes = 0usize;
+        #[cfg(target_arch = "wasm32")]
+        let sr = {
+            let actual = js_bridge::audio_sample_rate();
+            self.sample_rate.set(actual);
+            actual
+        };
+        #[cfg(not(target_arch = "wasm32"))]
         let sr = self.sample_rate.get_untracked();
+
         let profile = self.audio_profile.get_untracked();
         let modulator = AcousticModulator::new(AcousticConfig::new(sr, profile));
 
         for frame in frames {
             match frame.transport {
                 TransportKind::Sound => {
+                    sound_bytes += frame.bytes.len();
                     sound_pcm.extend_from_slice(&modulator.modulate(&frame.bytes));
                 }
                 TransportKind::Wifi => {
@@ -267,10 +293,14 @@ impl EngineHandles {
 
         #[cfg(target_arch = "wasm32")]
         if !sound_pcm.is_empty() {
+            let secs = (sound_pcm.len() as f32) / sr;
+            self.demod.lock().unwrap().reset();
+            self.sound_status
+                .set(format!("TX {sound_bytes}B ({secs:.1}s)"));
             js_bridge::play_audio_pcm(&sound_pcm, sr);
         }
         #[cfg(not(target_arch = "wasm32"))]
-        let _ = sound_pcm;
+        let _ = (sound_pcm, sound_bytes);
     }
 
     fn on_rx_bytes(&self, transport: TransportKind, link: Option<&str>, data: &[u8]) {
@@ -323,6 +353,7 @@ impl EngineHandles {
             self.my_nick.set(r.identity.nick.clone());
             self.my_peer_id.set(r.identity.peer_id.short_hex());
         }
+        self.known_peers.lock().unwrap().clear();
         self.messages.set(Vec::new());
         self.peers.set(Vec::new());
         self.push_system("PANIC WIPE COMPLETE: keys, peers, and history destroyed.");
@@ -370,7 +401,7 @@ pub fn App() -> impl IntoView {
     let sample_rate = RwSignal::new(48_000.0f32);
     let audio_level = RwSignal::new(0.0f32);
     let mic_listening = RwSignal::new(false);
-    let sound_status = RwSignal::new("Mic idle (click Listen for Sound chat)".to_string());
+    let sound_status = RwSignal::new("Mic idle".to_string());
     let wifi_peers_count = RwSignal::new(0u32);
     let wifi_ws_url = RwSignal::new("ws://192.168.43.1:8765/ws".to_string());
     let wifi_ws_status = RwSignal::new("Disconnected".to_string());
@@ -400,6 +431,7 @@ pub fn App() -> impl IntoView {
         router,
         demod,
         sdp_reassembler: Arc::new(Mutex::new(Reassembler::default())),
+        known_peers: Arc::new(Mutex::new(HashSet::new())),
         audio_profile,
         sample_rate,
         messages,
@@ -442,14 +474,34 @@ pub fn App() -> impl IntoView {
             *h_mic.demod.lock().unwrap() = AcousticDemodulator::new(AcousticConfig::new(sr, prof));
 
             let h_samples = h_mic.clone();
+            let last_ev = std::rc::Rc::new(std::cell::RefCell::new(String::new()));
             let on_samples = Closure::wrap(Box::new(move |arr: js_sys::Float32Array| {
                 let vec = arr.to_vec();
-                let frames = {
+                let (frames, status_update) = {
                     let mut d = h_samples.demod.lock().unwrap();
                     let f = d.feed(&vec);
                     h_samples.audio_level.set(d.last_signal_level);
-                    f
+                    let summary = if !d.stats.last_event.is_empty() {
+                        format!(
+                            "W:{} S:{} OK:{} E:{} · {}",
+                            d.stats.wake_hits,
+                            d.stats.sync_hits,
+                            d.stats.frames_ok,
+                            d.stats.crc_errors + d.stats.fec_errors,
+                            d.stats.last_event
+                        )
+                    } else {
+                        String::new()
+                    };
+                    let changed = !summary.is_empty() && *last_ev.borrow() != summary;
+                    if changed {
+                        *last_ev.borrow_mut() = summary.clone();
+                    }
+                    (f, if changed { Some(summary) } else { None })
                 };
+                if let Some(st) = status_update {
+                    h_samples.sound_status.set(st);
+                }
                 for frame in frames {
                     h_samples.on_rx_bytes(TransportKind::Sound, None, &frame);
                 }
@@ -489,7 +541,7 @@ pub fn App() -> impl IntoView {
         let sr = h_prof.sample_rate.get_untracked();
         *h_prof.demod.lock().unwrap() = AcousticDemodulator::new(AcousticConfig::new(sr, next));
         let label = match next {
-            AcousticProfile::Audible => "Audible 4-FSK (1.3-2.6 kHz)",
+            AcousticProfile::Audible => "Audible 4x4 MFSK (1.05-3.7 kHz)",
             AcousticProfile::Ultrasonic => "Ultrasonic 2-FSK (18.2-19.2 kHz)",
         };
         h_prof.push_system(format!("Audio modem profile -> {label}"));
@@ -1014,9 +1066,10 @@ pub fn App() -> impl IntoView {
                                     AcousticProfile::Ultrasonic => "Tone: Ultrasonic",
                                 }}
                             </button>
-                            <div class="meter" title=move || sound_status.get()>
+                            <div class="meter">
                                 <div class="meter-fill" style=move || format!("width: {}%", (audio_level.get() * 100.0) as u32)></div>
                             </div>
+                            <span class="sound-stat">{move || sound_status.get()}</span>
                         </div>
 
                         <div class="dock-group">

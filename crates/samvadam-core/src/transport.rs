@@ -20,7 +20,7 @@ impl TransportKind {
     /// Maximum raw payload per frame before fragmentation.
     pub fn max_frame_bytes(self) -> usize {
         match self {
-            Self::Sound => 96,
+            Self::Sound => 200,
             Self::Bluetooth => 220,
             Self::Wifi => 16_384,
         }
