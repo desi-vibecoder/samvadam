@@ -10,12 +10,12 @@ clap = { version = "4.5", features = ["derive"] }
 tokio = { version = "1.40", features = ["full"] }
 axum = { version = "0.8", features = ["ws"] }
 futures-util = "0.3"
-tower-http = { version = "0.6", features = ["cors"] }
+tower-http = { version = "0.6", features = ["cors", "fs"] }
 
 [features]
 default = []
-ble = ["dep:btleplug"]
+ble = ["dep:bluer"]
 
-[dependencies.btleplug]
-version = "0.11"
-optional = true
+# Needs BlueZ and the libdbus development files.
+[target.'cfg(target_os = "linux")'.dependencies]
+bluer = { version = "0.17", features = ["bluetoothd"], optional = true }

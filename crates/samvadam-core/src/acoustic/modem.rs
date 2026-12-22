@@ -1,4 +1,5 @@
 use super::ecc::{crc16, decode_bytes_fec, encode_bytes_fec, hamming84_decode_nibble};
+use super::fast::FastDemodulator;
 use serde::{Deserialize, Serialize};
 use std::f32::consts::PI;
 
@@ -8,6 +9,8 @@ pub enum AcousticProfile {
     /// Wake 780 Hz, 16 ms symbols. Fast, harmonic-safe, and resilient to room reverb.
     #[default]
     Audible,
+    /// Four tone groups at once with Reed-Solomon coding, about 3x faster (see `fast.rs`).
+    Fast,
     /// Near-ultrasonic 4-FSK (2 bits/symbol): [16100, 16600, 17100, 17600] Hz (Wake 15500 Hz),
     /// 14 ms symbols — within standard 44.1/48 kHz phone & laptop mic/speaker passbands.
     Ultrasonic,
@@ -29,7 +32,7 @@ impl Default for AcousticConfig {
 impl AcousticConfig {
     pub fn new(sample_rate: f32, profile: AcousticProfile) -> Self {
         let amplitude = match profile {
-            AcousticProfile::Audible => 0.55,
+            AcousticProfile::Audible | AcousticProfile::Fast => 0.55,
             AcousticProfile::Ultrasonic => 0.78,
         };
         Self {
@@ -41,35 +44,37 @@ impl AcousticConfig {
 
     fn wake_freq(&self) -> f32 {
         match self.profile {
-            AcousticProfile::Audible => 780.0,
+            AcousticProfile::Audible | AcousticProfile::Fast => 780.0,
             AcousticProfile::Ultrasonic => 15_500.0,
         }
     }
 
     fn low_tones(&self) -> &'static [f32] {
         match self.profile {
-            AcousticProfile::Audible => &[1050.0, 1300.0, 1750.0, 2050.0],
+            AcousticProfile::Audible | AcousticProfile::Fast => &[1050.0, 1300.0, 1750.0, 2050.0],
             AcousticProfile::Ultrasonic => &[16_100.0, 16_600.0, 17_100.0, 17_600.0],
         }
     }
 
     fn high_tones(&self) -> Option<&'static [f32]> {
         match self.profile {
-            AcousticProfile::Audible => Some(&[2450.0, 2850.0, 3300.0, 3700.0]),
+            AcousticProfile::Audible | AcousticProfile::Fast => {
+                Some(&[2450.0, 2850.0, 3300.0, 3700.0])
+            }
             AcousticProfile::Ultrasonic => None,
         }
     }
 
     fn bits_per_symbol(&self) -> usize {
         match self.profile {
-            AcousticProfile::Audible => 4,
+            AcousticProfile::Audible | AcousticProfile::Fast => 4,
             AcousticProfile::Ultrasonic => 2,
         }
     }
 
     fn symbol_samples(&self) -> usize {
         let ms = match self.profile {
-            AcousticProfile::Audible => 16.0,
+            AcousticProfile::Audible | AcousticProfile::Fast => 16.0,
             AcousticProfile::Ultrasonic => 14.0,
         };
         ((self.sample_rate * ms) / 1000.0).round() as usize
@@ -83,7 +88,9 @@ impl AcousticConfig {
     fn sync_pattern(&self) -> &'static [u8] {
         match self.profile {
             // Each nibble is `lo | (hi << 2)`; every lo in 0..4 and hi in 0..4 appears 2x
-            AcousticProfile::Audible => &[0x0, 0xF, 0x9, 0x6, 0xC, 0x3, 0x5, 0xA],
+            AcousticProfile::Audible | AcousticProfile::Fast => {
+                &[0x0, 0xF, 0x9, 0x6, 0xC, 0x3, 0x5, 0xA]
+            }
             // 2-bit symbols 0..4 each appear 2x
             AcousticProfile::Ultrasonic => &[0, 3, 1, 2, 3, 0, 2, 1],
         }
@@ -91,7 +98,7 @@ impl AcousticConfig {
 }
 
 /// Goertzel power at target frequency `freq` over `samples`.
-fn goertzel_power(samples: &[f32], sample_rate: f32, freq: f32) -> f32 {
+pub(super) fn goertzel_power(samples: &[f32], sample_rate: f32, freq: f32) -> f32 {
     let n = samples.len();
     if n == 0 {
         return 0.0;
@@ -120,6 +127,9 @@ impl AcousticModulator {
 
     /// Modulates up to 240 raw bytes into continuous-phase FSK float PCM samples in [-1.0, 1.0].
     pub fn modulate(&self, data: &[u8]) -> Vec<f32> {
+        if self.config.profile == AcousticProfile::Fast {
+            return super::fast::modulate(self.config.sample_rate, data);
+        }
         let len = data.len().min(240);
         let payload = &data[..len];
         let crc = crc16(payload);
@@ -273,6 +283,11 @@ impl AcousticDemodulator {
             last_signal_level: 0.0,
             stats: AcousticStats::default(),
         }
+    }
+
+    /// True while a transmission from someone else is being received.
+    pub fn is_receiving(&self) -> bool {
+        !matches!(self.state, DemodState::WaitWake { .. })
     }
 
     pub fn reset(&mut self) {
@@ -489,7 +504,7 @@ impl AcousticDemodulator {
         }
         let data_avg = sum / (count.max(1) as f32);
         let floor = match self.config.profile {
-            AcousticProfile::Audible => 1e-8,
+            AcousticProfile::Audible | AcousticProfile::Fast => 1e-8,
             AcousticProfile::Ultrasonic => 2e-9,
         };
         wake_p > floor && wake_p > data_avg * 2.2
@@ -667,6 +682,7 @@ impl AcousticDemodulator {
 pub struct DualAcousticDemodulator {
     pub audible: AcousticDemodulator,
     pub ultrasonic: AcousticDemodulator,
+    pub fast: FastDemodulator,
     pub last_signal_level: f32,
 }
 
@@ -681,50 +697,46 @@ impl DualAcousticDemodulator {
                 sample_rate,
                 AcousticProfile::Ultrasonic,
             )),
+            fast: FastDemodulator::new(sample_rate),
             last_signal_level: 0.0,
         }
+    }
+
+    pub fn is_receiving(&self) -> bool {
+        self.audible.is_receiving() || self.ultrasonic.is_receiving() || self.fast.is_receiving()
     }
 
     pub fn reset(&mut self) {
         self.audible.reset();
         self.ultrasonic.reset();
+        self.fast.reset();
     }
 
     pub fn feed(&mut self, samples: &[f32]) -> Vec<Vec<u8>> {
         let mut frames = self.audible.feed(samples);
         frames.extend(self.ultrasonic.feed(samples));
+        frames.extend(self.fast.feed(samples));
         self.last_signal_level = self.audible.last_signal_level;
         frames
     }
 
     pub fn stats_summary(&self) -> Option<String> {
-        let a = &self.audible.stats;
-        let u = &self.ultrasonic.stats;
-        let a_any = a.wake_hits + a.sync_hits + a.frames_ok + a.crc_errors + a.fec_errors > 0;
-        let u_any = u.wake_hits + u.sync_hits + u.frames_ok + u.crc_errors + u.fec_errors > 0;
-        if !a_any && !u_any {
-            return None;
-        }
         let mut parts = Vec::new();
-        if a_any {
-            parts.push(format!(
-                "AUD W:{} S:{} OK:{} E:{} ({})",
-                a.wake_hits,
-                a.sync_hits,
-                a.frames_ok,
-                a.crc_errors + a.fec_errors,
-                a.last_event
-            ));
+        for (name, s) in [
+            ("FAST", &self.fast.stats),
+            ("AUD", &self.audible.stats),
+            ("ULT", &self.ultrasonic.stats),
+        ] {
+            let errors = s.crc_errors + s.fec_errors;
+            if s.wake_hits + s.sync_hits + s.frames_ok + errors > 0 {
+                parts.push(format!(
+                    "{name} W:{} S:{} OK:{} E:{errors} ({})",
+                    s.wake_hits, s.sync_hits, s.frames_ok, s.last_event
+                ));
+            }
         }
-        if u_any {
-            parts.push(format!(
-                "ULT W:{} S:{} OK:{} E:{} ({})",
-                u.wake_hits,
-                u.sync_hits,
-                u.frames_ok,
-                u.crc_errors + u.fec_errors,
-                u.last_event
-            ));
+        if parts.is_empty() {
+            return None;
         }
         Some(parts.join(" | "))
     }

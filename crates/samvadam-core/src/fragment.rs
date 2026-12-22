@@ -1,3 +1,4 @@
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 
 #[derive(Debug, Clone)]
@@ -38,6 +39,15 @@ impl FragmentChunk {
     }
 }
 
+/// Fragment id derived from the content: re-sending the same data fills in missing chunks, while
+/// different data can never be mixed into an unfinished assembly.
+pub fn content_frag_id(data: &[u8]) -> [u8; 8] {
+    let digest = Sha256::digest(data);
+    let mut id = [0u8; 8];
+    id.copy_from_slice(&digest[..8]);
+    id
+}
+
 pub fn split_into_fragments(
     data: &[u8],
     max_chunk_payload: usize,
@@ -67,7 +77,9 @@ pub fn split_into_fragments(
 }
 
 struct PendingAssembly {
-    created_at: u32,
+    /// When the latest chunk arrived. Sound needs a minute or more for a long message, so an
+    /// assembly expires after silence, not after a fixed total time.
+    last_chunk_at: u32,
     total: u16,
     parts: Vec<Option<Vec<u8>>>,
     received: u16,
@@ -81,7 +93,7 @@ pub struct Reassembler {
 
 impl Default for Reassembler {
     fn default() -> Self {
-        Self::new(64, 30)
+        Self::new(64, 60)
     }
 }
 
@@ -96,7 +108,7 @@ impl Reassembler {
 
     pub fn prune(&mut self, now: u32) {
         self.pending
-            .retain(|_, v| now.saturating_sub(v.created_at) <= self.timeout_secs);
+            .retain(|_, v| now.saturating_sub(v.last_chunk_at) <= self.timeout_secs);
     }
 
     pub fn ingest(&mut self, now: u32, chunk: FragmentChunk) -> Option<Vec<u8>> {
@@ -105,7 +117,7 @@ impl Reassembler {
             if let Some(oldest_key) = self
                 .pending
                 .iter()
-                .min_by_key(|(_, v)| v.created_at)
+                .min_by_key(|(_, v)| v.last_chunk_at)
                 .map(|(k, _)| *k)
             {
                 self.pending.remove(&oldest_key);
@@ -116,7 +128,7 @@ impl Reassembler {
             .pending
             .entry(chunk.frag_id)
             .or_insert_with(|| PendingAssembly {
-                created_at: now,
+                last_chunk_at: now,
                 total: chunk.total,
                 parts: vec![None; chunk.total as usize],
                 received: 0,
@@ -125,6 +137,7 @@ impl Reassembler {
         if entry.total != chunk.total || (chunk.index as usize) >= entry.parts.len() {
             return None;
         }
+        entry.last_chunk_at = now;
         if entry.parts[chunk.index as usize].is_none() {
             entry.parts[chunk.index as usize] = Some(chunk.data);
             entry.received += 1;
@@ -159,5 +172,24 @@ mod tests {
         assert!(re.ingest(102, chunks[3].clone()).is_none());
         let done = re.ingest(103, chunks[1].clone()).unwrap();
         assert_eq!(done, raw);
+    }
+
+    #[test]
+    fn slow_sound_transfer_completes_but_silence_expires() {
+        let raw = vec![7u8; 800];
+        let chunks = split_into_fragments(&raw, 70, content_frag_id(&raw));
+        // One chunk every 10 s: two minutes in total, as over ultrasonic sound.
+        let mut re = Reassembler::default();
+        let mut done = None;
+        for (i, c) in chunks.iter().enumerate() {
+            done = re.ingest(1000 + 10 * i as u32, c.clone());
+        }
+        assert_eq!(done.unwrap(), raw);
+
+        let mut re = Reassembler::default();
+        re.ingest(1000, chunks[0].clone());
+        re.prune(1061);
+        assert!(re.pending.is_empty());
+        assert_ne!(content_frag_id(b"offer"), content_frag_id(b"answer"));
     }
 }

@@ -5,9 +5,9 @@ A Rust-based, decentralized, offline-first messaging application inspired by [pe
 ## Features
 
 - **Instant Transport Switching** (`Auto` | `Sound` | `Wi-Fi` | `Bluetooth` or `/mode <sound|wifi|ble|auto>`):
-  - **Sound (Speaker + Microphone):** Pure-Rust CPFSK acoustic modem (`samvadam-core::acoustic`) with Hamming(8,4) FEC + CRC-16, supporting **Audible 4-FSK** (`1.3–2.65 kHz`) and **Ultrasonic 2-FSK** (`18.2–19.2 kHz`). Works completely offline browser-to-browser.
-  - **Wi-Fi (Hotspot Host + Client Join):** Turn on a device Wi-Fi Hotspot, join peers to it, and connect P2P over **WebRTC DataChannels** (serverless LAN ICE, no internet required) paired via **QR code**, **Copy/Paste**, or **Sound chirp handshake** — or connect to `samvadam-node` WebSocket/UDP relay.
-  - **Bluetooth (BLE Mesh):** Web Bluetooth GATT Central client in Chromium browsers + native BLE bridge in `samvadam-node` using a shared Samvadam GATT service profile.
+  - **Sound (Speaker + Microphone):** Pure-Rust CPFSK acoustic modem (`samvadam-core::acoustic`) with error correction + CRC-16. **Fast** (`1.0–5.2 kHz`, the default) sends a short message in about 2.6 s, **Audible 4x4 MFSK** (`1.05–3.7 kHz`) in about 7 s and holds up a little better in loud or echoing rooms, **Ultrasonic 4-FSK** (`16.1–17.6 kHz`) in about 13 s. Receivers always listen for all three; private messages are confirmed and resent up to twice. Works completely offline browser-to-browser.
+  - **Wi-Fi (Hotspot Host + Client Join):** Turn on a device Wi-Fi Hotspot, join peers to it, and connect P2P over **WebRTC DataChannels** (serverless LAN ICE, no internet required) paired via **QR code**, **Copy/Paste**, or **Sound chirp handshake** — or open the page that `samvadam-node` serves on your network (see [Chat through a computer](#chat-through-a-computer)).
+  - **Bluetooth (BLE Mesh):** Browsers can connect to a Bluetooth device but cannot be one, so two phones cannot pair directly. A Linux computer running `samvadam-node` offers the service, and phones with a Chromium browser connect to it. Safari and Firefox have no Web Bluetooth.
 - **Bitchat-Style Mesh & Security (`samvadam-core`):**
   - **Identity:** X25519 static keypair (`PeerId` = first 8 bytes of `SHA-256(pub)`) + Ed25519 signatures (TTL excluded so relays decrement hops cleanly).
   - **E2EE Private Messages:** `Noise_XX_25519_ChaChaPoly_SHA256` (`snow`) for forward-secret live sessions, plus one-shot ephemeral X25519 + ChaCha20-Poly1305 sealed envelopes for acoustic links.
@@ -19,7 +19,7 @@ A Rust-based, decentralized, offline-first messaging application inspired by [pe
 
 - `crates/samvadam-core` — Pure-Rust protocol, crypto, mesh router, IRC parser, and acoustic modem DSP (shared by WASM & native).
 - `crates/samvadam-web` — Leptos (CSR/WASM) PWA built with Trunk for GitHub Pages (`/samvadam/`).
-- `crates/samvadam-node` — Optional native Rust CLI/relay node (Axum WebSocket hotspot relay, UDP LAN discovery, optional `btleplug` BLE support).
+- `crates/samvadam-node` — Optional native Rust CLI/relay node (Axum WebSocket hotspot relay, UDP LAN discovery, web app hosting, optional Bluetooth service on Linux via `bluer`).
 
 ## Deploy to GitHub Pages
 
@@ -42,3 +42,22 @@ rustup target add wasm32-unknown-unknown
 cargo install trunk
 trunk serve --public-url "/"
 ```
+
+## Chat Through a Computer
+
+Browsers do not let an https page (such as GitHub Pages) use a plain `ws://` relay. Instead, the node serves the app itself:
+
+```bash
+trunk build --release
+cargo run --release -p samvadam-node -- --nick pc
+```
+
+It prints an address such as `http://192.168.1.20:8765`. Open it on any device on the same Wi-Fi or hotspot, and it connects by itself. Browsers allow the microphone and Bluetooth only on https pages or `localhost`, so this page is for Wi-Fi chat.
+
+For Bluetooth on Linux (needs BlueZ and the libdbus development files, `dbus` on Arch or `libdbus-1-dev` on Debian/Ubuntu):
+
+```bash
+cargo run --release -p samvadam-node --features ble -- --nick pc
+```
+
+Then open the https site in Chrome on a phone and press **Pair BLE**. Wi-Fi and Bluetooth users can talk to each other through the node.
