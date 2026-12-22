@@ -258,7 +258,6 @@ mod wasm {
         const service = await server.getPrimaryService(SAMVADAM_BLE_SERVICE);
         const txChar = await service.getCharacteristic(SAMVADAM_BLE_TX_CHAR);
         const rxChar = await service.getCharacteristic(SAMVADAM_BLE_RX_CHAR);
-        await rxChar.startNotifications();
         const linkId = "ble-" + (device.id || Math.random().toString(36).slice(2, 8));
         rxChar.addEventListener("characteristicvaluechanged", (ev) => {
           const val = ev.target.value;
@@ -266,6 +265,8 @@ mod wasm {
             onData(linkId, new Uint8Array(val.buffer, val.byteOffset, val.byteLength));
           }
         });
+        // Last, because the other side says hello as soon as this succeeds.
+        await rxChar.startNotifications();
         device.addEventListener("gattserverdisconnected", () => {
           state.bleDevices = state.bleDevices.filter((d) => d.linkId !== linkId);
           onStatus("BLE peers: " + state.bleDevices.length);
