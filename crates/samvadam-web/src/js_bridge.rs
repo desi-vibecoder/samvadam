@@ -43,6 +43,10 @@ mod wasm {
           onStatus("Listening @ " + ctx.sampleRate + " Hz (AUD+ULT)");
           return true;
         }
+        if (!window.isSecureContext) {
+          onStatus("Browsers allow the microphone only on the https site. Wi-Fi chat works here.");
+          return false;
+        }
         const stream = await navigator.mediaDevices.getUserMedia({
           audio: {
             echoCancellation: false,
@@ -128,6 +132,25 @@ mod wasm {
     }
 
     // An https page may not open ws:// connections, except to this same computer.
+    // The relay address, when this page was opened from a samvadam-node. Otherwise "".
+    export async function own_relay_url() {
+      if (location.protocol !== "http:") return "";
+      try {
+        const resp = await fetch("/relay", { cache: "no-store" });
+        const ours = resp.ok && (await resp.text()) === "samvadam-node";
+        return ours ? "ws://" + location.host + "/ws" : "";
+      } catch (_) {
+        return "";
+      }
+    }
+
+    // Opens the web app served by the node itself. Returns its address.
+    export function open_node_page(wsUrl) {
+      const page = "http://" + new URL(wsUrl).host + "/";
+      window.open(page, "_blank", "noopener");
+      return page;
+    }
+
     export function ws_blocked_by_https(url) {
       try {
         const u = new URL(url);
@@ -218,6 +241,10 @@ mod wasm {
     }
 
     export async function ble_connect(onData, onStatus) {
+      if (!window.isSecureContext) {
+        onStatus("Browsers allow Bluetooth only on the https site.");
+        return false;
+      }
       if (!navigator.bluetooth) {
         onStatus("Web Bluetooth unsupported in this browser (use Chromium on Android/Desktop).");
         return false;
@@ -252,7 +279,13 @@ mod wasm {
       }
     }
 
-    export async function ble_broadcast(bytes) {
+    // A device refuses a second write while one is still running, so writes take turns.
+    export function ble_broadcast(bytes) {
+      state.bleTurn = (state.bleTurn || Promise.resolve()).then(() => ble_write_all(bytes));
+      return state.bleTurn;
+    }
+
+    async function ble_write_all(bytes) {
       for (const entry of state.bleDevices) {
         try {
           if (entry.txChar.properties && entry.txChar.properties.writeWithoutResponse) {
@@ -314,6 +347,8 @@ mod wasm {
         pub fn play_audio_pcm(samples: &[f32], sample_rate: f32);
 
         pub fn ws_blocked_by_https(url: &str) -> bool;
+        pub fn own_relay_url() -> js_sys::Promise;
+        pub fn open_node_page(ws_url: &str) -> String;
 
         pub fn webrtc_create_offer(
             on_data: &js_sys::Function,

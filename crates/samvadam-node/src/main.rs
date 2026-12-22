@@ -6,11 +6,12 @@ use samvadam_core::{
     parse_input, Identity, IrcCommand, MeshRouter, TransportKind, TransportMode, HELP_TEXT,
 };
 use std::collections::HashMap;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
+use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::io::{self, AsyncBufReadExt, BufReader};
 use tokio::net::UdpSocket;
-use tokio::sync::Mutex;
+use tokio::sync::{broadcast, Mutex};
 use wifi_relay::{
     build_app, dispatch_node_outbound, log_events, now_secs, spawn_udp_lan_loop, RelayState,
 };
@@ -27,10 +28,21 @@ struct Args {
     port: u16,
     #[arg(long, default_value_t = 8766)]
     udp_port: u16,
-    #[arg(long, default_value = "wifi")]
+    #[arg(long, default_value = "auto")]
     mode: String,
     #[arg(long, default_value_t = false)]
     no_udp: bool,
+    /// Folder with the built web app to serve. Uses ./dist if it exists.
+    #[arg(long)]
+    web: Option<PathBuf>,
+}
+
+/// The address other devices on the same network can reach this one at.
+async fn lan_ip() -> Option<IpAddr> {
+    let sock = UdpSocket::bind("0.0.0.0:0").await.ok()?;
+    // Picks a route only; connecting a UDP socket sends nothing.
+    sock.connect("192.168.0.1:9").await.ok()?;
+    Some(sock.local_addr().ok()?.ip())
 }
 
 #[tokio::main]
@@ -39,6 +51,7 @@ async fn main() {
     let id = Identity::generate(&args.nick);
     let mut router = MeshRouter::new(id);
     router.set_transport_available(TransportKind::Wifi, true);
+    router.set_transport_available(TransportKind::Sound, false);
     if let Some(m) = TransportMode::parse_str(&args.mode) {
         router.set_mode(m);
     }
@@ -74,12 +87,17 @@ async fn main() {
         clients: Mutex::new(HashMap::new()),
         udp,
         udp_port: args.udp_port,
+        ble: broadcast::channel(256).0,
     });
 
     spawn_udp_lan_loop(state.clone()).await;
-    let _ = ble_mesh::start_ble_scanner().await;
+    let _ble = ble_mesh::start(state.clone(), &args.nick).await;
 
-    let app = build_app(state.clone());
+    let web = args
+        .web
+        .or_else(|| Some(PathBuf::from("dist")))
+        .filter(|dir| dir.join("index.html").is_file());
+    let app = build_app(state.clone(), web.as_deref());
     let addr = SocketAddr::from(([0, 0, 0, 0], args.port));
     println!(
         "[wifi] WebSocket hotspot relay listening on ws://0.0.0.0:{}/ws",
@@ -88,6 +106,17 @@ async fn main() {
     let listener = tokio::net::TcpListener::bind(addr)
         .await
         .expect("failed to bind TCP port");
+    if web.is_some() {
+        let ip = lan_ip()
+            .await
+            .map_or("<this computer's IP>".into(), |ip| ip.to_string());
+        println!(
+            "[web] open http://{ip}:{} on any device on this Wi-Fi",
+            args.port
+        );
+    } else {
+        println!("[web] no web app to serve. Build it with `trunk build --release` first");
+    }
 
     tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;
@@ -196,6 +225,7 @@ async fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::wifi_relay::handle_frame;
     use samvadam_core::RouterEvent;
 
     #[tokio::test]
@@ -208,6 +238,7 @@ mod tests {
             clients: Mutex::new(HashMap::new()),
             udp: None,
             udp_port: 0,
+            ble: broadcast::channel(16).0,
         });
 
         let (tx_a, mut rx_a) = mpsc_channel();
@@ -239,6 +270,41 @@ mod tests {
         assert!(bob_res.events.iter().any(|e| matches!(
             e,
             RouterEvent::ChannelMessage { text, .. } if text == "hello hotspot!"
+        )));
+    }
+
+    #[tokio::test]
+    async fn bluetooth_and_wifi_clients_reach_each_other() {
+        let mut r = MeshRouter::new(Identity::generate("hub"));
+        r.set_transport_available(TransportKind::Sound, false);
+        r.set_transport_available(TransportKind::Wifi, true);
+        r.set_transport_available(TransportKind::Bluetooth, true);
+        let (tx, mut wifi) = mpsc_channel();
+        let state = Arc::new(RelayState {
+            router: Mutex::new(r),
+            clients: Mutex::new(HashMap::from([("link-a".to_string(), tx)])),
+            udp: None,
+            udp_port: 0,
+            ble: broadcast::channel(16).0,
+        });
+        let mut ble = state.ble.subscribe();
+
+        let mut alice = MeshRouter::new(Identity::generate("alice"));
+        alice.set_mode(TransportMode::BluetoothOnly);
+        let sent = alice.send_public(100, "#mesh", "from bluetooth");
+        handle_frame(&state, TransportKind::Bluetooth, "ble-1", &sent[0].bytes).await;
+        assert!(wifi.try_recv().is_ok());
+        while ble.try_recv().is_ok() {}
+
+        let mut bob = MeshRouter::new(Identity::generate("bob"));
+        bob.set_mode(TransportMode::WifiOnly);
+        let sent = bob.send_public(100, "#mesh", "from wifi");
+        handle_frame(&state, TransportKind::Wifi, "link-a", &sent[0].bytes).await;
+        let relayed = ble.try_recv().expect("frame for Bluetooth");
+        let got = alice.on_incoming_bytes(101, TransportKind::Bluetooth, Some("node"), &relayed);
+        assert!(got.events.iter().any(|e| matches!(
+            e,
+            RouterEvent::ChannelMessage { text, .. } if text == "from wifi"
         )));
     }
 

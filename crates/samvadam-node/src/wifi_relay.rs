@@ -7,16 +7,20 @@ use futures_util::{SinkExt, StreamExt};
 use samvadam_core::{MeshRouter, OutboundFrame, RouterEvent, TransportKind};
 use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::path::Path;
 use std::sync::Arc;
 use tokio::net::UdpSocket;
-use tokio::sync::{mpsc, Mutex};
+use tokio::sync::{broadcast, mpsc, Mutex};
 use tower_http::cors::CorsLayer;
+use tower_http::services::ServeDir;
 
 pub struct RelayState {
     pub router: Mutex<MeshRouter>,
     pub clients: Mutex<HashMap<String, mpsc::UnboundedSender<Vec<u8>>>>,
     pub udp: Option<Arc<UdpSocket>>,
     pub udp_port: u16,
+    /// Frames for everyone connected over Bluetooth.
+    pub ble: broadcast::Sender<Vec<u8>>,
 }
 
 pub fn now_secs() -> u32 {
@@ -29,8 +33,15 @@ pub fn now_secs() -> u32 {
 pub async fn dispatch_node_outbound(state: &Arc<RelayState>, frames: Vec<OutboundFrame>) {
     let clients = state.clients.lock().await;
     for frame in frames {
-        if frame.transport != TransportKind::Wifi {
-            continue;
+        match frame.transport {
+            TransportKind::Wifi => {}
+            TransportKind::Bluetooth => {
+                // A notification reaches every connected device, the original sender included.
+                // It ignores the copy, because it has seen that message already.
+                let _ = state.ble.send(frame.bytes);
+                continue;
+            }
+            TransportKind::Sound => continue,
         }
         for (link_id, tx) in clients.iter() {
             if frame.exclude_link.as_deref() == Some(link_id.as_str()) {
@@ -100,15 +111,33 @@ pub fn log_events(events: &[RouterEvent]) {
     }
 }
 
-pub fn build_app(state: Arc<RelayState>) -> Router {
-    Router::new()
-        .route(
+/// Feeds one received frame to the router and passes on whatever comes out.
+pub async fn handle_frame(state: &Arc<RelayState>, kind: TransportKind, link: &str, data: &[u8]) {
+    let outcome = {
+        let mut r = state.router.lock().await;
+        r.on_incoming_bytes(now_secs(), kind, Some(link), data)
+    };
+    log_events(&outcome.events);
+    dispatch_node_outbound(state, outcome.outbound).await;
+}
+
+/// With `web`, the node also serves the built web app. A page opened from here may use `/ws`,
+/// which browsers refuse to a page opened from an https site.
+pub fn build_app(state: Arc<RelayState>, web: Option<&Path>) -> Router {
+    let app = Router::new()
+        .route("/ws", get(ws_handler))
+        .route("/relay", get(|| async { "samvadam-node" }));
+    let app = match web {
+        // Trunk builds the app for /samvadam/ unless told otherwise.
+        Some(dir) => app
+            .nest_service("/samvadam", ServeDir::new(dir))
+            .fallback_service(ServeDir::new(dir)),
+        None => app.route(
             "/",
             get(|| async { "Samvadam Wi-Fi Mesh Relay active. Connect via /ws." }),
-        )
-        .route("/ws", get(ws_handler))
-        .layer(CorsLayer::permissive())
-        .with_state(state)
+        ),
+    };
+    app.layer(CorsLayer::permissive()).with_state(state)
 }
 
 async fn ws_handler(
@@ -143,12 +172,7 @@ async fn handle_ws_client(socket: WebSocket, state: Arc<RelayState>) {
 
     while let Some(Ok(msg)) = receiver.next().await {
         if let Message::Binary(data) = msg {
-            let outcome = {
-                let mut r = state.router.lock().await;
-                r.on_incoming_bytes(now_secs(), TransportKind::Wifi, Some(&link_id), &data)
-            };
-            log_events(&outcome.events);
-            dispatch_node_outbound(&state, outcome.outbound).await;
+            handle_frame(&state, TransportKind::Wifi, &link_id, &data).await;
         }
     }
 
@@ -164,13 +188,7 @@ pub async fn spawn_udp_lan_loop(state: Arc<RelayState>) {
     tokio::spawn(async move {
         let mut buf = vec![0u8; 65_535];
         while let Ok((len, _addr)) = udp.recv_from(&mut buf).await {
-            let data = &buf[..len];
-            let outcome = {
-                let mut r = state.router.lock().await;
-                r.on_incoming_bytes(now_secs(), TransportKind::Wifi, Some("udp-lan"), data)
-            };
-            log_events(&outcome.events);
-            dispatch_node_outbound(&state, outcome.outbound).await;
+            handle_frame(&state, TransportKind::Wifi, "udp-lan", &buf[..len]).await;
         }
     });
 }

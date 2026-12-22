@@ -90,7 +90,7 @@ fn format_clock(ts: u32) -> String {
     format!("{h:02}:{m:02}:{s:02}")
 }
 
-/// How often to announce ourselves. Over sound one announce lasts 10 s or more, so it is rare.
+/// How often to announce ourselves. Over sound one announce lasts 4 to 10 s, so it is rare.
 #[cfg(target_arch = "wasm32")]
 const RADIO_ANNOUNCE_SECS: u32 = 30;
 #[cfg(target_arch = "wasm32")]
@@ -122,6 +122,8 @@ struct EngineHandles {
     mic_listening: RwSignal<bool>,
     sound_status: RwSignal<String>,
     wifi_peers_count: RwSignal<u32>,
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    wifi_ws_status: RwSignal<String>,
     ble_status: RwSignal<String>,
     pairing_status: RwSignal<String>,
     remote_token_input: RwSignal<String>,
@@ -314,6 +316,70 @@ impl EngineHandles {
         }
     }
 
+    /// `keep` reconnects by itself, for a page that came from the relay in the first place.
+    #[cfg(target_arch = "wasm32")]
+    fn connect_relay(&self, url: String, keep: bool) {
+        let status = self.wifi_ws_status;
+        if js_bridge::ws_blocked_by_https(&url) {
+            let page = js_bridge::open_node_page(&url);
+            status.set(format!(
+                "browsers block this from an https page, chat at {page} instead"
+            ));
+            return;
+        }
+        let Ok(ws) = web_sys::WebSocket::new(&url) else {
+            status.set("Invalid WebSocket URL".into());
+            return;
+        };
+        ws.set_binary_type(web_sys::BinaryType::Arraybuffer);
+
+        let h = self.clone();
+        let on_open = Closure::wrap(Box::new(move |_: web_sys::Event| {
+            status.set("Relay connected".into());
+            h.router
+                .lock()
+                .unwrap()
+                .set_transport_available(TransportKind::Wifi, true);
+            h.send_announce_on(&[TransportKind::Wifi]);
+        }) as Box<dyn FnMut(web_sys::Event)>);
+        ws.set_onopen(Some(on_open.as_ref().unchecked_ref()));
+        on_open.forget();
+
+        let h = self.clone();
+        let on_msg = Closure::wrap(Box::new(move |ev: web_sys::MessageEvent| {
+            if let Ok(ab) = ev.data().dyn_into::<js_sys::ArrayBuffer>() {
+                let arr = js_sys::Uint8Array::new(&ab);
+                h.on_rx_bytes(TransportKind::Wifi, Some("ws-relay"), &arr.to_vec());
+            }
+        }) as Box<dyn FnMut(web_sys::MessageEvent)>);
+        ws.set_onmessage(Some(on_msg.as_ref().unchecked_ref()));
+        on_msg.forget();
+
+        let h = self.clone();
+        let on_close = Closure::wrap(Box::new(move |_: web_sys::CloseEvent| {
+            if h.wifi_peers_count.get_untracked() == 0 {
+                h.router
+                    .lock()
+                    .unwrap()
+                    .set_transport_available(TransportKind::Wifi, false);
+            }
+            if keep {
+                status.set("Relay closed, trying again".into());
+                let (h, url) = (h.clone(), url.clone());
+                set_timeout(
+                    move || h.connect_relay(url, true),
+                    std::time::Duration::from_secs(3),
+                );
+            } else {
+                status.set("Relay closed".into());
+            }
+        }) as Box<dyn FnMut(web_sys::CloseEvent)>);
+        ws.set_onclose(Some(on_close.as_ref().unchecked_ref()));
+        on_close.forget();
+
+        self.ws.set_value(Some(ws));
+    }
+
     #[cfg(target_arch = "wasm32")]
     fn on_rtc_status(&self, msg: &str) {
         if msg == "failed" {
@@ -462,7 +528,14 @@ impl EngineHandles {
             let prof = self.audio_profile.get_untracked();
             let modulator = AcousticModulator::new(AcousticConfig::new(sr, prof));
             let mut secs = 0.0;
-            for chunk in split_into_fragments(tok.as_bytes(), 70, content_frag_id(tok.as_bytes())) {
+            // The slower profiles lose long frames more easily, and a lost one is sent whole.
+            let size = if prof == AcousticProfile::Fast {
+                160
+            } else {
+                70
+            };
+            for chunk in split_into_fragments(tok.as_bytes(), size, content_frag_id(tok.as_bytes()))
+            {
                 let mut frame = vec![0x53u8, 0x57u8];
                 frame.extend_from_slice(&chunk.to_bytes());
                 secs += modulator.modulate(&frame).len() as f32 / sr + 0.4;
@@ -491,7 +564,7 @@ pub fn App() -> impl IntoView {
     let next_msg_id = RwSignal::new(1u64);
     let my_nick = RwSignal::new(initial_nick);
     let my_peer_id = RwSignal::new(initial_peer);
-    let audio_profile = RwSignal::new(AcousticProfile::Audible);
+    let audio_profile = RwSignal::new(AcousticProfile::Fast);
     let sample_rate = RwSignal::new(48_000.0f32);
     let audio_level = RwSignal::new(0.0f32);
     let mic_listening = RwSignal::new(false);
@@ -538,6 +611,7 @@ pub fn App() -> impl IntoView {
         mic_listening,
         sound_status,
         wifi_peers_count,
+        wifi_ws_status,
         ble_status,
         pairing_status,
         remote_token_input,
@@ -650,16 +724,20 @@ pub fn App() -> impl IntoView {
     let toggle_audio_profile = move |_| {
         let h_prof = engine.get_value();
         let next = match h_prof.audio_profile.get_untracked() {
+            AcousticProfile::Fast => AcousticProfile::Audible,
             AcousticProfile::Audible => AcousticProfile::Ultrasonic,
-            AcousticProfile::Ultrasonic => AcousticProfile::Audible,
+            AcousticProfile::Ultrasonic => AcousticProfile::Fast,
         };
         h_prof.audio_profile.set(next);
         let label = match next {
-            AcousticProfile::Audible => "Audible 4x4 MFSK (1.05-3.7 kHz)",
+            AcousticProfile::Fast => "Fast (1.0-5.2 kHz)",
+            AcousticProfile::Audible => {
+                "Audible 4x4 MFSK (1.05-3.7 kHz), slower, for loud or echoing rooms"
+            }
             AcousticProfile::Ultrasonic => "Ultrasonic 4-FSK (16.1-17.6 kHz)",
         };
         h_prof.push_system(format!(
-            "TX audio profile -> {label} (RX auto-listens to both Audible & Ultrasonic)"
+            "TX audio profile -> {label} (RX always listens for all three)"
         ));
     };
 
@@ -822,54 +900,24 @@ pub fn App() -> impl IntoView {
     let connect_ws_relay = Callback::new(move |_| {
         let h_ws = engine.get_value();
         #[cfg(target_arch = "wasm32")]
-        {
-            let url = wifi_ws_url.get_untracked();
-            if js_bridge::ws_blocked_by_https(&url) {
-                wifi_ws_status.set(
-                    "Blocked: browsers do not allow ws:// from an https page. Use a wss:// address, or pair by QR code".into(),
-                );
-                return;
-            }
-            let Ok(ws) = web_sys::WebSocket::new(&url) else {
-                wifi_ws_status.set("Invalid WebSocket URL".into());
-                return;
-            };
-            ws.set_binary_type(web_sys::BinaryType::Arraybuffer);
-
-            let h_open = h_ws.clone();
-            let on_open = Closure::wrap(Box::new(move |_: web_sys::Event| {
-                wifi_ws_status.set("Relay connected".into());
-                h_open
-                    .router
-                    .lock()
-                    .unwrap()
-                    .set_transport_available(TransportKind::Wifi, true);
-                h_open.send_announce();
-            }) as Box<dyn FnMut(web_sys::Event)>);
-            ws.set_onopen(Some(on_open.as_ref().unchecked_ref()));
-            on_open.forget();
-
-            let h_msg = h_ws.clone();
-            let on_msg = Closure::wrap(Box::new(move |ev: web_sys::MessageEvent| {
-                if let Ok(ab) = ev.data().dyn_into::<js_sys::ArrayBuffer>() {
-                    let arr = js_sys::Uint8Array::new(&ab);
-                    h_msg.on_rx_bytes(TransportKind::Wifi, Some("ws-relay"), &arr.to_vec());
-                }
-            }) as Box<dyn FnMut(web_sys::MessageEvent)>);
-            ws.set_onmessage(Some(on_msg.as_ref().unchecked_ref()));
-            on_msg.forget();
-
-            let on_close = Closure::wrap(Box::new(move |_: web_sys::CloseEvent| {
-                wifi_ws_status.set("Relay closed".into());
-            }) as Box<dyn FnMut(web_sys::CloseEvent)>);
-            ws.set_onclose(Some(on_close.as_ref().unchecked_ref()));
-            on_close.forget();
-
-            h_ws.ws.set_value(Some(ws));
-        }
+        h_ws.connect_relay(wifi_ws_url.get_untracked(), false);
         #[cfg(not(target_arch = "wasm32"))]
         let _ = (&h_ws, wifi_ws_url);
     });
+
+    #[cfg(target_arch = "wasm32")]
+    {
+        let h = handles.clone();
+        wasm_bindgen_futures::spawn_local(async move {
+            let found = wasm_bindgen_futures::JsFuture::from(js_bridge::own_relay_url()).await;
+            if let Some(url) = found.ok().and_then(|v| v.as_string()) {
+                if !url.is_empty() {
+                    wifi_ws_url.set(url.clone());
+                    h.connect_relay(url, true);
+                }
+            }
+        });
+    }
 
     let scan_qr_camera = Callback::new(move |_| {
         let h_qr_scan = engine.get_value();
@@ -1126,7 +1174,7 @@ pub fn App() -> impl IntoView {
                         <h3 class="panel-title">{move || format!("Peers ({})", peers.get().len())}</h3>
                         <For
                             each=move || peers.get()
-                            key=|p| p.hex_id.clone()
+                            key=|p| (p.hex_id.clone(), p.nick.clone(), p.transports.clone())
                             children=move |peer| {
                                 let pid = peer.peer_id;
                                 view! {
@@ -1157,6 +1205,7 @@ pub fn App() -> impl IntoView {
                             </button>
                             <button class="btn" on:click=toggle_audio_profile>
                                 {move || match audio_profile.get() {
+                                    AcousticProfile::Fast => "TX: Fast",
                                     AcousticProfile::Audible => "TX: Audible",
                                     AcousticProfile::Ultrasonic => "TX: Ultrasonic",
                                 }}
