@@ -5,7 +5,7 @@ A Rust-based, decentralized, offline-first messaging application inspired by [pe
 ## Features
 
 - **Instant Transport Switching** (`Auto` | `Sound` | `Wi-Fi` | `Bluetooth` or `/mode <sound|wifi|ble|auto>`):
-  - **Sound (Speaker + Microphone):** Pure-Rust CPFSK acoustic modem (`samvadam-core::acoustic`) with Hamming(8,4) FEC + CRC-16, supporting **Audible 4-FSK** (`1.3–2.65 kHz`) and **Ultrasonic 2-FSK** (`18.2–19.2 kHz`). Works completely offline browser-to-browser.
+  - **Sound (Speaker + Microphone):** Pure-Rust CPFSK acoustic modem (`samvadam-core::acoustic`) with Hamming(8,4) FEC + CRC-16, supporting **Audible 4x4 MFSK** (`1.05–3.7 kHz`) and **Ultrasonic 4-FSK** (`16.1–17.6 kHz`). A short message takes about 7 s (audible) or 13 s (ultrasonic); private messages are confirmed and resent up to twice. Works completely offline browser-to-browser.
   - **Wi-Fi (Hotspot Host + Client Join):** Turn on a device Wi-Fi Hotspot, join peers to it, and connect P2P over **WebRTC DataChannels** (serverless LAN ICE, no internet required) paired via **QR code**, **Copy/Paste**, or **Sound chirp handshake** — or connect to `samvadam-node` WebSocket/UDP relay.
   - **Bluetooth (BLE Mesh):** Web Bluetooth GATT Central client in Chromium browsers + native BLE bridge in `samvadam-node` using a shared Samvadam GATT service profile.
 - **Bitchat-Style Mesh & Security (`samvadam-core`):**

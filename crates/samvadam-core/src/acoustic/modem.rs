@@ -275,6 +275,11 @@ impl AcousticDemodulator {
         }
     }
 
+    /// True while a transmission from someone else is being received.
+    pub fn is_receiving(&self) -> bool {
+        !matches!(self.state, DemodState::WaitWake { .. })
+    }
+
     pub fn reset(&mut self) {
         self.buf.clear();
         self.scan_pos = 0;
@@ -683,6 +688,10 @@ impl DualAcousticDemodulator {
             )),
             last_signal_level: 0.0,
         }
+    }
+
+    pub fn is_receiving(&self) -> bool {
+        self.audible.is_receiving() || self.ultrasonic.is_receiving()
     }
 
     pub fn reset(&mut self) {

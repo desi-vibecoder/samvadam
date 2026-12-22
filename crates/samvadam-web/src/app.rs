@@ -2,14 +2,14 @@ use crate::sdp_codec::decode_signal;
 use crate::storage::{load_or_create_identity, save_identity, wipe_storage};
 use leptos::prelude::*;
 use samvadam_core::acoustic::{
-    AcousticConfig, AcousticModulator, AcousticProfile, DualAcousticDemodulator,
+    AcousticConfig, AcousticModulator, AcousticProfile, DualAcousticDemodulator, SoundTxQueue,
 };
 use samvadam_core::fragment::{FragmentChunk, Reassembler};
 use samvadam_core::{
     parse_input, IrcCommand, MeshRouter, OutboundFrame, PeerId, PeerInfo, RouterEvent,
     TransportKind, TransportMode, HELP_TEXT,
 };
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 #[cfg(target_arch = "wasm32")]
@@ -17,7 +17,7 @@ use crate::js_bridge;
 #[cfg(target_arch = "wasm32")]
 use crate::sdp_codec::{encode_signal, render_qr_svg};
 #[cfg(target_arch = "wasm32")]
-use samvadam_core::fragment::split_into_fragments;
+use samvadam_core::fragment::{content_frag_id, split_into_fragments};
 #[cfg(target_arch = "wasm32")]
 use wasm_bindgen::prelude::*;
 #[cfg(target_arch = "wasm32")]
@@ -90,10 +90,23 @@ fn format_clock(ts: u32) -> String {
     format!("{h:02}:{m:02}:{s:02}")
 }
 
+/// How often to announce ourselves. Over sound one announce lasts 10 s or more, so it is rare.
+#[cfg(target_arch = "wasm32")]
+const RADIO_ANNOUNCE_SECS: u32 = 30;
+#[cfg(target_arch = "wasm32")]
+const SOUND_ANNOUNCE_SECS: u32 = 240;
+/// While nobody has been found yet, the first announce may simply have been missed.
+#[cfg(target_arch = "wasm32")]
+const SOUND_ANNOUNCE_ALONE_SECS: u32 = 60;
+/// Do not answer the same peer's sound announce more often than this.
+const ANNOUNCE_REPLY_SECS: u32 = 120;
+
 #[derive(Clone)]
 struct EngineHandles {
     router: Arc<Mutex<MeshRouter>>,
     demod: Arc<Mutex<DualAcousticDemodulator>>,
+    sound_queue: Arc<Mutex<SoundTxQueue>>,
+    announce_replies: Arc<Mutex<HashMap<PeerId, u32>>>,
     sdp_reassembler: Arc<Mutex<Reassembler>>,
     known_peers: Arc<Mutex<HashSet<PeerId>>>,
     audio_profile: RwSignal<AcousticProfile>,
@@ -170,6 +183,7 @@ impl EngineHandles {
                             peer.hops
                         ));
                     }
+                    self.answer_sound_announce(&peer);
                 }
                 RouterEvent::ChannelMessage {
                     from,
@@ -239,29 +253,105 @@ impl EngineHandles {
         self.dispatch_outbound(outcome.outbound);
     }
 
+    /// A peer heard over sound that does not know us yet gets our announce back, so one press of
+    /// Announce is enough for both sides.
+    fn answer_sound_announce(&self, peer: &PeerInfo) {
+        if peer.knows_us || !peer.transports_seen.contains(&TransportKind::Sound) {
+            return;
+        }
+        let now = now_secs();
+        {
+            let mut replies = self.announce_replies.lock().unwrap();
+            if let Some(last) = replies.get(&peer.peer_id) {
+                if now.saturating_sub(*last) < ANNOUNCE_REPLY_SECS {
+                    return;
+                }
+            }
+            replies.insert(peer.peer_id, now);
+        }
+        self.send_announce_on(&[TransportKind::Sound]);
+    }
+
+    /// Plays the next queued sound frame when the channel is free. Runs on a timer.
+    #[cfg(target_arch = "wasm32")]
+    fn pump_sound(&self) {
+        let now_ms = js_sys::Date::now();
+        let receiving =
+            self.mic_listening.get_untracked() && self.demod.lock().unwrap().is_receiving();
+        let (frame, waiting, sending) = {
+            let mut q = self.sound_queue.lock().unwrap();
+            let frame = q.poll(now_ms, receiving, js_sys::Math::random() * 700.0);
+            (frame, q.len(), !q.is_empty() || q.is_playing(now_ms))
+        };
+        if let Some(bytes) = frame {
+            let sr = js_bridge::audio_sample_rate();
+            self.sample_rate.set(sr);
+            let profile = self.audio_profile.get_untracked();
+            let pcm = AcousticModulator::new(AcousticConfig::new(sr, profile)).modulate(&bytes);
+            let secs = pcm.len() as f64 / sr as f64;
+            self.demod.lock().unwrap().reset();
+            js_bridge::play_audio_pcm(&pcm, sr);
+            self.sound_queue
+                .lock()
+                .unwrap()
+                .sent_until(now_ms + secs * 1000.0, js_sys::Math::random() * 2000.0);
+            let more = if waiting > 0 {
+                format!(", {waiting} waiting")
+            } else {
+                String::new()
+            };
+            self.sound_status
+                .set(format!("TX {}B ({secs:.1}s{more})", bytes.len()));
+        }
+
+        // Count the wait for a confirmation from the end of our own sending.
+        let now = now_secs();
+        if sending {
+            self.router.lock().unwrap().hold_resends(now);
+        } else if !receiving {
+            let outcome = self.router.lock().unwrap().poll_resends(now);
+            self.apply_outcome(outcome);
+        }
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn on_rtc_status(&self, msg: &str) {
+        if msg == "failed" {
+            self.pairing_status.set(
+                "Could not connect. Check that both devices are on the same hotspot, then create a new code.".into(),
+            );
+            return;
+        }
+        let Some(n) = msg
+            .strip_prefix("open:")
+            .and_then(|v| v.parse::<u32>().ok())
+        else {
+            return;
+        };
+        let before = self.wifi_peers_count.get_untracked();
+        self.wifi_peers_count.set(n);
+        self.router
+            .lock()
+            .unwrap()
+            .set_transport_available(TransportKind::Wifi, n > 0);
+        if n > before {
+            self.pairing_status
+                .set(format!("Connected over Wi-Fi! ({n} direct)"));
+            self.send_announce_on(&[TransportKind::Wifi]);
+        } else if n < before {
+            self.pairing_status
+                .set(format!("A Wi-Fi peer disconnected ({n} left)."));
+        }
+    }
+
     fn dispatch_outbound(&self, frames: Vec<OutboundFrame>) {
         if frames.is_empty() {
             return;
         }
-        let mut sound_pcm: Vec<f32> = Vec::new();
-        let mut sound_bytes = 0usize;
-        #[cfg(target_arch = "wasm32")]
-        let sr = {
-            let actual = js_bridge::audio_sample_rate();
-            self.sample_rate.set(actual);
-            actual
-        };
-        #[cfg(not(target_arch = "wasm32"))]
-        let sr = self.sample_rate.get_untracked();
-
-        let profile = self.audio_profile.get_untracked();
-        let modulator = AcousticModulator::new(AcousticConfig::new(sr, profile));
-
         for frame in frames {
             match frame.transport {
                 TransportKind::Sound => {
-                    sound_bytes += frame.bytes.len();
-                    sound_pcm.extend_from_slice(&modulator.modulate(&frame.bytes));
+                    self.sound_queue.lock().unwrap().push(frame.bytes);
                 }
                 TransportKind::Wifi => {
                     #[cfg(target_arch = "wasm32")]
@@ -290,17 +380,6 @@ impl EngineHandles {
                 }
             }
         }
-
-        #[cfg(target_arch = "wasm32")]
-        if !sound_pcm.is_empty() {
-            let secs = (sound_pcm.len() as f32) / sr;
-            self.demod.lock().unwrap().reset();
-            self.sound_status
-                .set(format!("TX {sound_bytes}B ({secs:.1}s)"));
-            js_bridge::play_audio_pcm(&sound_pcm, sr);
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        let _ = (sound_pcm, sound_bytes);
     }
 
     fn on_rx_bytes(&self, transport: TransportKind, link: Option<&str>, data: &[u8]) {
@@ -338,7 +417,19 @@ impl EngineHandles {
         self.dispatch_outbound(frames);
     }
 
+    fn send_announce_on(&self, kinds: &[TransportKind]) {
+        let frames = self
+            .router
+            .lock()
+            .unwrap()
+            .send_announce_on(now_secs(), kinds);
+        self.dispatch_outbound(frames);
+    }
+
     fn set_mode(&self, new_mode: TransportMode) {
+        if !new_mode.allows(TransportKind::Sound) {
+            self.sound_queue.lock().unwrap().clear();
+        }
         self.router.lock().unwrap().set_mode(new_mode);
         self.mode.set(new_mode);
         self.push_system(format!("Switched transport mode -> {}", new_mode.label()));
@@ -354,12 +445,14 @@ impl EngineHandles {
             self.my_peer_id.set(r.identity.peer_id.short_hex());
         }
         self.known_peers.lock().unwrap().clear();
+        self.sound_queue.lock().unwrap().clear();
+        self.announce_replies.lock().unwrap().clear();
         self.messages.set(Vec::new());
         self.peers.set(Vec::new());
         self.push_system("PANIC WIPE COMPLETE: keys, peers, and history destroyed.");
     }
 
-    fn chirp_token(&self, tok: &str, frag_seed: u8) {
+    fn chirp_token(&self, tok: &str) {
         if tok.is_empty() {
             return;
         }
@@ -368,18 +461,19 @@ impl EngineHandles {
             let sr = js_bridge::audio_sample_rate();
             let prof = self.audio_profile.get_untracked();
             let modulator = AcousticModulator::new(AcousticConfig::new(sr, prof));
-            let mut pcm = Vec::new();
-            for chunk in split_into_fragments(tok.as_bytes(), 70, [frag_seed; 8]) {
+            let mut secs = 0.0;
+            for chunk in split_into_fragments(tok.as_bytes(), 70, content_frag_id(tok.as_bytes())) {
                 let mut frame = vec![0x53u8, 0x57u8];
                 frame.extend_from_slice(&chunk.to_bytes());
-                pcm.extend_from_slice(&modulator.modulate(&frame));
+                secs += modulator.modulate(&frame).len() as f32 / sr + 0.4;
+                self.sound_queue.lock().unwrap().push(frame);
             }
-            js_bridge::play_audio_pcm(&pcm, sr);
-            self.pairing_status
-                .set("Chirped pairing token over speaker!".into());
+            self.pairing_status.set(format!(
+                "Sending the code by sound, about {secs:.0} seconds. Keep both devices close, with the other mic on."
+            ));
         }
         #[cfg(not(target_arch = "wasm32"))]
-        let _ = (tok, frag_seed);
+        let _ = tok;
     }
 }
 
@@ -427,6 +521,8 @@ pub fn App() -> impl IntoView {
     let handles = EngineHandles {
         router,
         demod,
+        sound_queue: Arc::new(Mutex::new(SoundTxQueue::default())),
+        announce_replies: Arc::new(Mutex::new(HashMap::new())),
         sdp_reassembler: Arc::new(Mutex::new(Reassembler::default())),
         known_peers: Arc::new(Mutex::new(HashSet::new())),
         audio_profile,
@@ -453,6 +549,37 @@ pub fn App() -> impl IntoView {
     handles.push_system("Switch anytime between Sound (speaker/mic), Wi-Fi (hotspot WebRTC/relay), and Bluetooth (BLE). Type /help for IRC commands.");
 
     let engine = StoredValue::new(handles.clone());
+
+    #[cfg(target_arch = "wasm32")]
+    {
+        let h = handles.clone();
+        set_interval(
+            move || h.pump_sound(),
+            std::time::Duration::from_millis(100),
+        );
+        let h = handles.clone();
+        set_interval(
+            move || h.send_announce_on(&[TransportKind::Wifi, TransportKind::Bluetooth]),
+            std::time::Duration::from_secs(RADIO_ANNOUNCE_SECS as u64),
+        );
+        let h = handles.clone();
+        set_interval(
+            {
+                let rounds = std::cell::Cell::new(0u32);
+                move || {
+                    rounds.set(rounds.get() + 1);
+                    let due = rounds.get() % (SOUND_ANNOUNCE_SECS / SOUND_ANNOUNCE_ALONE_SECS) == 0;
+                    if (due || h.peers.get_untracked().is_empty())
+                        && h.mic_listening.get_untracked()
+                        && h.sound_queue.lock().unwrap().is_empty()
+                    {
+                        h.send_announce_on(&[TransportKind::Sound]);
+                    }
+                }
+            },
+            std::time::Duration::from_secs(SOUND_ANNOUNCE_ALONE_SECS as u64),
+        );
+    }
 
     let toggle_mic = move |_| {
         let h_mic = engine.get_value();
@@ -508,6 +635,10 @@ pub fn App() -> impl IntoView {
                 if let Ok(val) = wasm_bindgen_futures::JsFuture::from(prom).await {
                     if val.as_bool().unwrap_or(false) {
                         h_flag.mic_listening.set(true);
+                        // Setting a nickname just before already queued one.
+                        if h_flag.sound_queue.lock().unwrap().is_empty() {
+                            h_flag.send_announce_on(&[TransportKind::Sound]);
+                        }
                     }
                 }
             });
@@ -592,20 +723,7 @@ pub fn App() -> impl IntoView {
 
             let h_stat = h_offer.clone();
             let on_status = Closure::wrap(Box::new(move |msg: String| {
-                if let Some(n) = msg
-                    .strip_prefix("open:")
-                    .and_then(|v| v.parse::<u32>().ok())
-                {
-                    h_stat.wifi_peers_count.set(n);
-                    h_stat
-                        .router
-                        .lock()
-                        .unwrap()
-                        .set_transport_available(TransportKind::Wifi, n > 0);
-                    if n > 0 {
-                        h_stat.send_announce();
-                    }
-                }
+                h_stat.on_rtc_status(&msg);
             }) as Box<dyn FnMut(String)>);
 
             let h_res = h_offer.clone();
@@ -658,20 +776,7 @@ pub fn App() -> impl IntoView {
                         as Box<dyn FnMut(String, js_sys::Uint8Array)>);
                 let h_stat = h_done.clone();
                 let on_status = Closure::wrap(Box::new(move |msg: String| {
-                    if let Some(n) = msg
-                        .strip_prefix("open:")
-                        .and_then(|v| v.parse::<u32>().ok())
-                    {
-                        h_stat.wifi_peers_count.set(n);
-                        h_stat
-                            .router
-                            .lock()
-                            .unwrap()
-                            .set_transport_available(TransportKind::Wifi, n > 0);
-                        if n > 0 {
-                            h_stat.send_announce();
-                        }
-                    }
+                    h_stat.on_rtc_status(&msg);
                 }) as Box<dyn FnMut(String)>);
                 wasm_bindgen_futures::spawn_local(async move {
                     let prom = js_bridge::webrtc_accept_offer(
@@ -697,14 +802,15 @@ pub fn App() -> impl IntoView {
                 });
             } else {
                 wasm_bindgen_futures::spawn_local(async move {
+                    // "Connected" is shown only once the channel really opens (on_rtc_status).
+                    h_done
+                        .pairing_status
+                        .set("Answer accepted, connecting...".into());
                     let prom = js_bridge::webrtc_accept_answer(&sdp_json);
-                    match wasm_bindgen_futures::JsFuture::from(prom).await {
-                        Ok(_) => h_done
+                    if let Err(e) = wasm_bindgen_futures::JsFuture::from(prom).await {
+                        h_done
                             .pairing_status
-                            .set("WebRTC connected over Wi-Fi!".into()),
-                        Err(e) => h_done
-                            .pairing_status
-                            .set(format!("Accept answer error: {e:?}")),
+                            .set(format!("Accept answer error: {e:?}"));
                     }
                 });
             }
@@ -718,6 +824,12 @@ pub fn App() -> impl IntoView {
         #[cfg(target_arch = "wasm32")]
         {
             let url = wifi_ws_url.get_untracked();
+            if js_bridge::ws_blocked_by_https(&url) {
+                wifi_ws_status.set(
+                    "Blocked: browsers do not allow ws:// from an https page. Use a wss:// address, or pair by QR code".into(),
+                );
+                return;
+            }
             let Ok(ws) = web_sys::WebSocket::new(&url) else {
                 wifi_ws_status.set("Invalid WebSocket URL".into());
                 return;
@@ -789,15 +901,13 @@ pub fn App() -> impl IntoView {
     });
 
     let chirp_offer_cb = Callback::new(move |_| {
-        engine
-            .get_value()
-            .chirp_token(&offer_token.get_untracked(), 0xAA);
+        engine.get_value().chirp_token(&offer_token.get_untracked());
     });
 
     let chirp_answer_cb = Callback::new(move |_| {
         engine
             .get_value()
-            .chirp_token(&answer_token.get_untracked(), 0xBB);
+            .chirp_token(&answer_token.get_untracked());
     });
 
     let on_wipe_tap = move |_| {

@@ -9,6 +9,8 @@ pub enum TransportKind {
 }
 
 impl TransportKind {
+    pub const ALL: [Self; 3] = [Self::Sound, Self::Wifi, Self::Bluetooth];
+
     pub fn mask_bit(self) -> u8 {
         match self {
             Self::Sound => 1 << 0,

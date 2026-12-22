@@ -121,6 +121,23 @@ mod wasm {
       });
     }
 
+    function watchConnection(pc, onStatus) {
+      pc.addEventListener("connectionstatechange", () => {
+        if (pc.connectionState === "failed") onStatus("failed");
+      });
+    }
+
+    // An https page may not open ws:// connections, except to this same computer.
+    export function ws_blocked_by_https(url) {
+      try {
+        const u = new URL(url);
+        const local = ["localhost", "127.0.0.1", "[::1]"].includes(u.hostname);
+        return location.protocol === "https:" && u.protocol === "ws:" && !local;
+      } catch (_) {
+        return false;
+      }
+    }
+
     function wireDataChannel(peerId, pc, dc, onData, onStatus) {
       dc.binaryType = "arraybuffer";
       dc.onopen = () => {
@@ -141,6 +158,7 @@ mod wasm {
     export async function webrtc_create_offer(onData, onStatus) {
       const peerId = "rtc-" + Math.random().toString(36).slice(2, 10);
       const pc = new RTCPeerConnection({ iceServers: [] });
+      watchConnection(pc, onStatus);
       const dc = pc.createDataChannel("samvadam", { ordered: true });
       wireDataChannel(peerId, pc, dc, onData, onStatus);
       state.pendingPc = pc;
@@ -154,6 +172,7 @@ mod wasm {
     export async function webrtc_accept_offer(offerJson, onData, onStatus) {
       const peerId = "rtc-" + Math.random().toString(36).slice(2, 10);
       const pc = new RTCPeerConnection({ iceServers: [] });
+      watchConnection(pc, onStatus);
       pc.ondatachannel = (ev) => {
         wireDataChannel(peerId, pc, ev.channel, onData, onStatus);
       };
@@ -293,6 +312,8 @@ mod wasm {
         ) -> js_sys::Promise;
         pub fn stop_audio_input();
         pub fn play_audio_pcm(samples: &[f32], sample_rate: f32);
+
+        pub fn ws_blocked_by_https(url: &str) -> bool;
 
         pub fn webrtc_create_offer(
             on_data: &js_sys::Function,

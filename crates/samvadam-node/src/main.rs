@@ -102,6 +102,16 @@ async fn main() {
         }
     });
 
+    let resend_state = state.clone();
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            let out = resend_state.router.lock().await.poll_resends(now_secs());
+            log_events(&out.events);
+            dispatch_node_outbound(&resend_state, out.outbound).await;
+        }
+    });
+
     println!("Type messages or /help for IRC commands:");
     let mut lines = BufReader::new(io::stdin()).lines();
     while let Ok(Some(line)) = lines.next_line().await {

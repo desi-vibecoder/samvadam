@@ -11,6 +11,13 @@ use std::collections::{HashMap, HashSet, VecDeque};
 const MAX_SEEN_ENTRIES: usize = 1000;
 const SEEN_TTL_SECS: u32 = 300;
 const PEER_REACHABLE_SECS: u32 = 90;
+/// Announcing over sound takes 10 s or more, so it happens rarely and such peers are kept longer.
+const SOUND_PEER_REACHABLE_SECS: u32 = 600;
+/// How long to wait for a delivery confirmation, counted from the end of our own sending.
+const ACK_WAIT_SECS: u32 = 10;
+const SOUND_ACK_WAIT_SECS: u32 = 25;
+const MAX_RESENDS: u8 = 2;
+const MAX_DELIVERED_IDS: usize = 500;
 const MAX_HISTORY_CACHE: usize = 200;
 
 #[derive(Debug, Clone)]
@@ -26,6 +33,8 @@ pub struct PeerInfo {
     pub verified: bool,
     pub favorite: bool,
     pub e2ee_ready: bool,
+    /// The peer listed us as a neighbour in its latest announce.
+    pub knows_us: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -69,6 +78,15 @@ struct QueuedPm {
     created_at: u32,
 }
 
+/// A private message that was sent but not yet confirmed by the recipient.
+struct UnackedPm {
+    target: PeerId,
+    text: String,
+    resends: u8,
+    wait_secs: u32,
+    deadline: u32,
+}
+
 /// Core multi-transport mesh router inspired by bitchat.
 pub struct MeshRouter {
     pub identity: Identity,
@@ -81,6 +99,9 @@ pub struct MeshRouter {
     seen: VecDeque<([u8; 16], u32)>,
     seen_set: HashSet<[u8; 16]>,
     outbox: HashMap<PeerId, Vec<QueuedPm>>,
+    unacked: HashMap<[u8; 8], UnackedPm>,
+    /// Private messages already shown, so a resend is confirmed again but not shown twice.
+    delivered: VecDeque<(PeerId, [u8; 8])>,
     history: VecDeque<Packet>,
 }
 
@@ -100,6 +121,8 @@ impl MeshRouter {
             seen: VecDeque::new(),
             seen_set: HashSet::new(),
             outbox: HashMap::new(),
+            unacked: HashMap::new(),
+            delivered: VecDeque::new(),
             history: VecDeque::new(),
         }
     }
@@ -155,7 +178,14 @@ impl MeshRouter {
         let mut list: Vec<&PeerInfo> = self
             .peers
             .values()
-            .filter(|p| now.saturating_sub(p.last_seen) <= PEER_REACHABLE_SECS)
+            .filter(|p| {
+                let keep = if p.transports_seen.contains(&TransportKind::Sound) {
+                    SOUND_PEER_REACHABLE_SECS
+                } else {
+                    PEER_REACHABLE_SECS
+                };
+                now.saturating_sub(p.last_seen) <= keep
+            })
             .collect();
         list.sort_by(|a, b| a.nick.cmp(&b.nick));
         list
@@ -193,9 +223,114 @@ impl MeshRouter {
     }
 
     pub fn send_announce(&mut self, now: u32) -> Vec<OutboundFrame> {
+        self.send_announce_on(now, &TransportKind::ALL)
+    }
+
+    /// Announce only on those of `kinds` that are currently active.
+    pub fn send_announce_on(&mut self, now: u32, kinds: &[TransportKind]) -> Vec<OutboundFrame> {
+        let mut transports = self.active_transports();
+        transports.retain(|t| kinds.contains(t));
+        if transports.is_empty() {
+            return Vec::new();
+        }
         let pkt = self.build_announce(now);
         self.mark_seen(&pkt, now);
-        self.emit_packet_to_transports(&pkt, &self.active_transports(), None, None)
+        self.emit_packet_to_transports(&pkt, &transports, None, None)
+    }
+
+    /// Push resend deadlines back while our own sound is still queued or playing.
+    pub fn hold_resends(&mut self, now: u32) {
+        for pm in self.unacked.values_mut() {
+            pm.deadline = pm.deadline.max(now + pm.wait_secs);
+        }
+    }
+
+    /// Call regularly: resends unconfirmed private messages, then reports the ones that failed.
+    pub fn poll_resends(&mut self, now: u32) -> RouterOutcome {
+        let mut out = RouterOutcome::default();
+        let due: Vec<[u8; 8]> = self
+            .unacked
+            .iter()
+            .filter(|(_, pm)| now >= pm.deadline)
+            .map(|(id, _)| *id)
+            .collect();
+        for msg_id in due {
+            let Some(pm) = self.unacked.remove(&msg_id) else {
+                continue;
+            };
+            let peer = self.peers.get(&pm.target).cloned();
+            let nick = peer
+                .as_ref()
+                .map(|p| p.nick.clone())
+                .unwrap_or_else(|| format!("@{}", pm.target.short_hex()));
+            let frames = if pm.resends >= MAX_RESENDS {
+                None
+            } else if self.noise.has_transport(&pm.target) {
+                self.build_noise_pm_frames(now, pm.target, msg_id, &pm.text)
+                    .ok()
+            } else {
+                peer.and_then(|p| self.build_sealed_pm_frames(now, &p, msg_id, &pm.text).ok())
+            };
+            match frames {
+                Some(frames) => {
+                    if let Some(again) = self.unacked.get_mut(&msg_id) {
+                        again.resends = pm.resends + 1;
+                    }
+                    out.outbound.extend(frames);
+                    out.events.push(RouterEvent::SystemNotice(format!(
+                        "No confirmation from {nick} yet, sending again ({}/{MAX_RESENDS})...",
+                        pm.resends + 1
+                    )));
+                }
+                None => out.events.push(RouterEvent::SystemNotice(format!(
+                    "{nick} did not confirm your private message. It may not have arrived."
+                ))),
+            }
+        }
+        out
+    }
+
+    fn track_unacked(
+        &mut self,
+        now: u32,
+        target: PeerId,
+        msg_id: [u8; 8],
+        text: &str,
+        transports: &[TransportKind],
+    ) {
+        let wait_secs = if transports.contains(&TransportKind::Sound) {
+            SOUND_ACK_WAIT_SECS
+        } else {
+            ACK_WAIT_SECS
+        };
+        self.unacked.insert(
+            msg_id,
+            UnackedPm {
+                target,
+                text: text.to_string(),
+                resends: 0,
+                wait_secs,
+                deadline: now + wait_secs,
+            },
+        );
+    }
+
+    /// Records a received private message. Returns false when it was already shown.
+    fn mark_delivered(&mut self, from: PeerId, msg_id: [u8; 8]) -> bool {
+        if self.delivered.contains(&(from, msg_id)) {
+            return false;
+        }
+        if self.delivered.len() >= MAX_DELIVERED_IDS {
+            self.delivered.pop_front();
+        }
+        self.delivered.push_back((from, msg_id));
+        true
+    }
+
+    fn touch_peer(&mut self, id: &PeerId, now: u32) {
+        if let Some(p) = self.peers.get_mut(id) {
+            p.last_seen = now;
+        }
     }
 
     pub fn send_public(&mut self, now: u32, channel: &str, text: &str) -> Vec<OutboundFrame> {
@@ -339,7 +474,9 @@ impl MeshRouter {
                                     verified: true,
                                     favorite: false,
                                     e2ee_ready: self.noise.has_transport(&pkt.sender),
+                                    knows_us: false,
                                 });
+                            info.knows_us = ann.neighbors.contains(&self.identity.peer_id);
                             info.nick = ann.nick;
                             info.x25519_public = ann.x25519_public;
                             info.ed25519_public = ann.ed25519_public;
@@ -367,6 +504,9 @@ impl MeshRouter {
                     .get(&pkt.sender)
                     .map(|p| pkt.verify_signature(&p.ed25519_public))
                     .unwrap_or(false);
+                if verified {
+                    self.touch_peer(&pkt.sender, now);
+                }
                 if let Ok(raw_payload) = pkt.decompressed_payload() {
                     if let Ok(chat) = ChatPayload::from_bytes(&raw_payload) {
                         self.cache_history(pkt.clone());
@@ -451,15 +591,18 @@ impl MeshRouter {
                                     .get(&pkt.sender)
                                     .map(|p| p.nick.clone())
                                     .unwrap_or_else(|| format!("@{}", pkt.sender.short_hex()));
-                                outcome.events.push(RouterEvent::PrivateMessage {
-                                    from: pkt.sender,
-                                    nick,
-                                    text,
-                                    transport: ingress_transport,
-                                    hops,
-                                    forward_secret,
-                                    timestamp: pkt.timestamp,
-                                });
+                                self.touch_peer(&pkt.sender, now);
+                                if self.mark_delivered(pkt.sender, msg_id) {
+                                    outcome.events.push(RouterEvent::PrivateMessage {
+                                        from: pkt.sender,
+                                        nick,
+                                        text,
+                                        transport: ingress_transport,
+                                        hops,
+                                        forward_secret,
+                                        timestamp: pkt.timestamp,
+                                    });
+                                }
                                 let mut ack = Packet::new(
                                     MessageType::Ack,
                                     self.identity.peer_id,
@@ -484,10 +627,14 @@ impl MeshRouter {
                 if pkt.payload.len() == 8 {
                     let mut msg_id = [0u8; 8];
                     msg_id.copy_from_slice(&pkt.payload);
-                    outcome.events.push(RouterEvent::DeliveryAck {
-                        from: pkt.sender,
-                        msg_id,
-                    });
+                    if self.unacked.get(&msg_id).map(|pm| pm.target) == Some(pkt.sender) {
+                        self.unacked.remove(&msg_id);
+                        self.touch_peer(&pkt.sender, now);
+                        outcome.events.push(RouterEvent::DeliveryAck {
+                            from: pkt.sender,
+                            msg_id,
+                        });
+                    }
                 }
             }
             _ => {}
@@ -512,6 +659,8 @@ impl MeshRouter {
         self.seen.clear();
         self.seen_set.clear();
         self.outbox.clear();
+        self.unacked.clear();
+        self.delivered.clear();
         self.history.clear();
     }
 
@@ -578,6 +727,7 @@ impl MeshRouter {
             .get(&target)
             .map(|p| self.transports_for_peer(p))
             .unwrap_or_else(|| self.active_transports());
+        self.track_unacked(now, target, msg_id, text, &transports);
         Ok(self.emit_packet_to_transports(&pkt, &transports, None, None))
     }
 
@@ -608,6 +758,7 @@ impl MeshRouter {
         self.mark_seen(&pkt, now);
 
         let transports = self.transports_for_peer(peer);
+        self.track_unacked(now, peer.peer_id, msg_id, text, &transports);
         Ok(self.emit_packet_to_transports(&pkt, &transports, None, None))
     }
 
@@ -816,6 +967,93 @@ mod tests {
             }
         }
         assert!(alice_got_msg);
+    }
+
+    fn sound_pair() -> (MeshRouter, MeshRouter) {
+        let mut a = MeshRouter::new(Identity::generate("alice"));
+        let mut b = MeshRouter::new(Identity::generate("bob"));
+        a.set_mode(TransportMode::SoundOnly);
+        b.set_mode(TransportMode::SoundOnly);
+        for f in a.send_announce(100) {
+            b.on_incoming_bytes(100, TransportKind::Sound, None, &f.bytes);
+        }
+        for f in b.send_announce(100) {
+            a.on_incoming_bytes(100, TransportKind::Sound, None, &f.bytes);
+        }
+        (a, b)
+    }
+
+    fn deliver(to: &mut MeshRouter, now: u32, frames: &[OutboundFrame]) -> RouterOutcome {
+        let mut all = RouterOutcome::default();
+        for f in frames {
+            let o = to.on_incoming_bytes(now, TransportKind::Sound, None, &f.bytes);
+            all.events.extend(o.events);
+            all.outbound.extend(o.outbound);
+        }
+        all
+    }
+
+    fn count_pms(events: &[RouterEvent]) -> usize {
+        events
+            .iter()
+            .filter(|e| matches!(e, RouterEvent::PrivateMessage { .. }))
+            .count()
+    }
+
+    #[test]
+    fn lost_ack_is_resent_and_shown_once() {
+        let (mut a, mut b) = sound_pair();
+        let sent = a.send_private(200, b.identity.peer_id, "hi");
+        let got = deliver(&mut b, 210, &sent.outbound);
+        assert_eq!(count_pms(&got.events), 1);
+        assert_eq!(got.outbound.len(), 1, "bob confirms");
+
+        // The confirmation is lost. Nothing happens early, then the message goes out again.
+        a.hold_resends(213);
+        assert!(a.poll_resends(237).outbound.is_empty());
+        let again = a.poll_resends(238);
+        assert!(!again.outbound.is_empty());
+
+        let got = deliver(&mut b, 250, &again.outbound);
+        assert_eq!(count_pms(&got.events), 0, "not shown twice");
+        let acked = deliver(&mut a, 260, &got.outbound);
+        assert!(matches!(
+            acked.events[..],
+            [RouterEvent::DeliveryAck { .. }]
+        ));
+        assert!(a.poll_resends(9_999).events.is_empty());
+    }
+
+    #[test]
+    fn gives_up_after_two_resends_and_says_so() {
+        let (mut a, b) = sound_pair();
+        a.send_private(200, b.identity.peer_id, "anyone?");
+        assert!(!a.poll_resends(300).outbound.is_empty());
+        assert!(!a.poll_resends(400).outbound.is_empty());
+        let last = a.poll_resends(500);
+        assert!(last.outbound.is_empty());
+        assert!(
+            matches!(&last.events[..], [RouterEvent::SystemNotice(m)] if m.contains("did not confirm"))
+        );
+        assert!(a.poll_resends(600).events.is_empty());
+    }
+
+    #[test]
+    fn announce_tells_us_whether_the_peer_knows_us() {
+        let (mut a, b) = sound_pair();
+        // Bob announced after hearing Alice, so Alice need not announce back.
+        assert!(a.peers[&b.identity.peer_id].knows_us);
+        let mut c = MeshRouter::new(Identity::generate("carol"));
+        let ann = c.send_announce(120);
+        deliver(&mut a, 121, &ann);
+        assert!(!a.peers[&c.identity.peer_id].knows_us);
+    }
+
+    #[test]
+    fn sound_peers_stay_listed_between_rare_announces() {
+        let (a, _) = sound_pair();
+        assert_eq!(a.reachable_peers(100 + 400).len(), 1);
+        assert_eq!(a.reachable_peers(100 + 601).len(), 0);
     }
 
     #[test]
