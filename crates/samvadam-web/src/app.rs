@@ -280,10 +280,11 @@ impl EngineHandles {
         let now_ms = js_sys::Date::now();
         let receiving =
             self.mic_listening.get_untracked() && self.demod.lock().unwrap().is_receiving();
-        let (frame, waiting, sending) = {
+        let (frame, waiting, sending, playing) = {
             let mut q = self.sound_queue.lock().unwrap();
             let frame = q.poll(now_ms, receiving, js_sys::Math::random() * 700.0);
-            (frame, q.len(), !q.is_empty() || q.is_playing(now_ms))
+            let playing = q.is_playing(now_ms);
+            (frame, q.len(), !q.is_empty() || playing, playing)
         };
         if let Some(bytes) = frame {
             let sr = js_bridge::audio_sample_rate();
@@ -304,6 +305,16 @@ impl EngineHandles {
             };
             self.sound_status
                 .set(format!("TX {}B ({secs:.1}s{more})", bytes.len()));
+        } else if waiting > 0 && !playing {
+            let reason = if receiving {
+                "channel busy"
+            } else {
+                "waiting gap"
+            };
+            let msg = format!("TX queued ({waiting}, {reason})");
+            if self.sound_status.get_untracked() != msg {
+                self.sound_status.set(msg);
+            }
         }
 
         // Count the wait for a confirmation from the end of our own sending.
@@ -417,6 +428,8 @@ impl EngineHandles {
         for frame in frames {
             match frame.transport {
                 TransportKind::Sound => {
+                    #[cfg(target_arch = "wasm32")]
+                    let _ = js_bridge::audio_sample_rate();
                     self.sound_queue.lock().unwrap().push(frame.bytes);
                 }
                 TransportKind::Wifi => {

@@ -257,9 +257,20 @@ impl Default for ToneEq {
 }
 
 enum DemodState {
-    WaitWake { consecutive_hits: usize },
-    WaitWakeEnd { steps_in_wake: usize },
-    CollectFrame { start_offset: usize },
+    WaitWake {
+        consecutive_hits: usize,
+    },
+    WaitWakeEnd {
+        steps_in_wake: usize,
+    },
+    CollectFrame {
+        start_offset: usize,
+    },
+    CollectBody {
+        data_start: usize,
+        payload_len: usize,
+        eq: ToneEq,
+    },
 }
 
 pub struct AcousticDemodulator {
@@ -287,7 +298,11 @@ impl AcousticDemodulator {
 
     /// True while a transmission from someone else is being received.
     pub fn is_receiving(&self) -> bool {
-        !matches!(self.state, DemodState::WaitWake { .. })
+        match self.state {
+            DemodState::WaitWake { .. } => false,
+            DemodState::WaitWakeEnd { steps_in_wake } => steps_in_wake <= 24,
+            DemodState::CollectFrame { .. } | DemodState::CollectBody { .. } => true,
+        }
     }
 
     pub fn reset(&mut self) {
@@ -343,10 +358,20 @@ impl AcousticDemodulator {
                         break;
                     }
                     let slice = &self.buf[self.scan_pos..self.scan_pos + sym_n];
-                    if self.is_wake_present(slice) && steps_in_wake < 45 {
+                    if self.is_wake_present(slice) {
                         self.scan_pos += step;
-                        self.state = DemodState::WaitWakeEnd {
-                            steps_in_wake: steps_in_wake + 1,
+                        if steps_in_wake < 45 {
+                            self.state = DemodState::WaitWakeEnd {
+                                steps_in_wake: steps_in_wake + 1,
+                            };
+                        } else if steps_in_wake == 45 {
+                            // Continuous tone/hum/whine rather than a finite wake burst.
+                            self.stats.last_event = "Ignored steady tone".into();
+                            self.state = DemodState::WaitWakeEnd { steps_in_wake: 46 };
+                        }
+                    } else if steps_in_wake >= 45 {
+                        self.state = DemodState::WaitWake {
+                            consecutive_hits: 0,
                         };
                     } else {
                         let search_start = self.scan_pos.saturating_sub(sym_n * 2);
@@ -359,8 +384,9 @@ impl AcousticDemodulator {
                     let sync_len = self.config.sync_pattern().len();
                     let bps = self.config.bits_per_symbol();
                     let syms_per_byte = 8 / bps;
-                    // Wait until full sync search window + 2 length FEC bytes are buffered
-                    let min_samples = start_offset + (sync_len + syms_per_byte * 2 + 6) * sym_n;
+                    // Wait until the entire sync search window (6 symbols) plus sync and 2 length FEC bytes fit.
+                    let min_samples =
+                        start_offset + (6 + sync_len + syms_per_byte * 2) * sym_n + sym_n / 2;
                     if self.buf.len() < min_samples {
                         break;
                     }
@@ -376,10 +402,6 @@ impl AcousticDemodulator {
 
                     self.stats.sync_hits += 1;
                     let data_start = aligned + sync_len * sym_n;
-                    let len_syms_end = data_start + 2 * syms_per_byte * sym_n;
-                    if self.buf.len() < len_syms_end {
-                        break;
-                    }
                     let b0 = self.decode_byte_at(data_start, &eq);
                     let b1 = self.decode_byte_at(data_start + syms_per_byte * sym_n, &eq);
                     let (lo, e0) = hamming84_decode_nibble(b0);
@@ -404,6 +426,20 @@ impl AcousticDemodulator {
                         continue;
                     }
 
+                    self.scan_pos = data_start;
+                    self.state = DemodState::CollectBody {
+                        data_start,
+                        payload_len,
+                        eq,
+                    };
+                }
+                DemodState::CollectBody {
+                    data_start,
+                    payload_len,
+                    eq,
+                } => {
+                    let bps = self.config.bits_per_symbol();
+                    let syms_per_byte = 8 / bps;
                     let total_raw_bytes = 1 + payload_len + 2;
                     let total_fec_bytes = total_raw_bytes * 2;
                     let total_data_syms = total_fec_bytes * syms_per_byte;
@@ -473,13 +509,22 @@ impl AcousticDemodulator {
 
         let keep_from = match self.state {
             DemodState::CollectFrame { start_offset } => start_offset.min(self.scan_pos),
+            DemodState::CollectBody { data_start, .. } => {
+                data_start.saturating_sub(sym_n).min(self.scan_pos)
+            }
             _ => self.scan_pos,
         };
         if keep_from > 4096 {
             self.buf.drain(0..keep_from);
             self.scan_pos = self.scan_pos.saturating_sub(keep_from);
-            if let DemodState::CollectFrame { start_offset } = &mut self.state {
-                *start_offset = start_offset.saturating_sub(keep_from);
+            match &mut self.state {
+                DemodState::CollectFrame { start_offset } => {
+                    *start_offset = start_offset.saturating_sub(keep_from);
+                }
+                DemodState::CollectBody { data_start, .. } => {
+                    *data_start = data_start.saturating_sub(keep_from);
+                }
+                _ => {}
             }
         }
 
@@ -503,11 +548,12 @@ impl AcousticDemodulator {
             }
         }
         let data_avg = sum / (count.max(1) as f32);
-        let floor = match self.config.profile {
-            AcousticProfile::Audible | AcousticProfile::Fast => 1e-8,
-            AcousticProfile::Ultrasonic => 2e-9,
+        let mean_sq = slice.iter().map(|s| s * s).sum::<f32>() / slice.len().max(1) as f32;
+        let (floor, ratio, energy_share) = match self.config.profile {
+            AcousticProfile::Audible | AcousticProfile::Fast => (1e-7, 2.5, 0.01),
+            AcousticProfile::Ultrasonic => (2e-7, 3.0, 0.01),
         };
-        wake_p > floor && wake_p > data_avg * 2.2
+        wake_p > floor && wake_p > data_avg * ratio && wake_p > mean_sq * energy_share
     }
 
     fn center_slice(&self, offset: usize) -> &[f32] {
@@ -552,7 +598,13 @@ impl AcousticDemodulator {
             off += fine_step;
         }
 
-        if best_matches >= sync.len() - 2 && best_score > (sync.len() as f32 * 0.40) {
+        let (min_matches, min_score) = match self.config.profile {
+            AcousticProfile::Ultrasonic => (sync.len() - 1, sync.len() as f32 * 0.55),
+            AcousticProfile::Audible | AcousticProfile::Fast => {
+                (sync.len() - 2, sync.len() as f32 * 0.40)
+            }
+        };
+        if best_matches >= min_matches && best_score > min_score {
             let eq = self.measure_tone_eq(best_off);
             Some((best_off, eq))
         } else {
@@ -714,8 +766,22 @@ impl DualAcousticDemodulator {
 
     pub fn feed(&mut self, samples: &[f32]) -> Vec<Vec<u8>> {
         let mut frames = self.audible.feed(samples);
-        frames.extend(self.ultrasonic.feed(samples));
-        frames.extend(self.fast.feed(samples));
+        if !frames.is_empty() {
+            self.ultrasonic.reset();
+            self.fast.reset();
+        }
+        let ult = self.ultrasonic.feed(samples);
+        if !ult.is_empty() {
+            self.audible.reset();
+            self.fast.reset();
+            frames.extend(ult);
+        }
+        let fast = self.fast.feed(samples);
+        if !fast.is_empty() {
+            self.audible.reset();
+            self.ultrasonic.reset();
+            frames.extend(fast);
+        }
         self.last_signal_level = self.audible.last_signal_level;
         frames
     }
@@ -855,6 +921,65 @@ mod tests {
             decoded.extend(dual.feed(chunk));
         }
         assert_eq!(decoded.len(), 1, "ult stats: {:?}", dual.ultrasonic.stats);
+        assert_eq!(dual.ultrasonic.stats.sync_hits, 1);
         assert_eq!(decoded[0], payload);
+    }
+
+    #[test]
+    fn noise_and_steady_whine_do_not_hold_channel_busy() {
+        let mut x = 99u32;
+        let noise: Vec<f32> = (0..48_000 * 6)
+            .map(|_| {
+                x = x.wrapping_mul(1664525).wrapping_add(1013904223);
+                ((x as f32 / u32::MAX as f32) * 2.0 - 1.0) * 0.005
+            })
+            .collect();
+        let mut dual = DualAcousticDemodulator::new(48_000.0);
+        for chunk in noise.chunks(1024) {
+            assert!(dual.feed(chunk).is_empty());
+            assert!(
+                !dual.is_receiving(),
+                "noise falsely held channel busy: {:?}",
+                dual.stats_summary()
+            );
+        }
+
+        // Steady 15.5 kHz coil whine (even strong enough to pass the power floor) must be ignored.
+        let whine: Vec<f32> = (0..48_000 * 6)
+            .map(|i| 0.01 * (2.0 * PI * 15_500.0 * i as f32 / 48_000.0).sin())
+            .collect();
+        let mut dual = DualAcousticDemodulator::new(48_000.0);
+        let mut busy_chunks = 0usize;
+        for chunk in whine.chunks(1024) {
+            assert!(dual.feed(chunk).is_empty());
+            if dual.is_receiving() {
+                busy_chunks += 1;
+            }
+        }
+        assert!(
+            busy_chunks < 20,
+            "steady 15.5kHz tone held channel busy for {busy_chunks} chunks: {:?}",
+            dual.stats_summary()
+        );
+        assert_eq!(dual.ultrasonic.stats.sync_hits, 0);
+    }
+
+    #[test]
+    fn fast_profile_does_not_leave_sibling_demodulators_busy() {
+        let tx = AcousticModulator::new(AcousticConfig::new(48_000.0, AcousticProfile::Fast));
+        let mut dual = DualAcousticDemodulator::new(48_000.0);
+        let payload = b"hello public mesh over fast sound!";
+        let mut stream = vec![0.0f32; 2000];
+        stream.extend(tx.modulate(payload));
+        stream.extend(vec![0.0f32; 4000]);
+
+        let mut decoded = Vec::new();
+        for chunk in stream.chunks(1024) {
+            decoded.extend(dual.feed(chunk));
+        }
+        assert_eq!(decoded, vec![payload.to_vec()]);
+        assert!(!dual.is_receiving(), "stats: {:?}", dual.stats_summary());
+        assert_eq!(dual.ultrasonic.stats.sync_hits, 0);
+        assert_eq!(dual.audible.stats.sync_hits, 0);
     }
 }

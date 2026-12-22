@@ -434,13 +434,19 @@ impl MeshRouter {
         }
 
         if pkt.msg_type == MessageType::Fragment {
-            if let Some(chunk) = FragmentChunk::from_bytes(&pkt.payload) {
-                if let Some(full_bytes) = self.reassembler.ingest(now, chunk) {
-                    let inner =
-                        self.on_incoming_bytes(now, ingress_transport, ingress_link, &full_bytes);
-                    outcome.events.extend(inner.events);
-                    outcome.outbound.extend(inner.outbound);
-                    return outcome;
+            if let Ok(raw_frag) = pkt.decompressed_payload() {
+                if let Some(chunk) = FragmentChunk::from_bytes(&raw_frag) {
+                    if let Some(full_bytes) = self.reassembler.ingest(now, chunk) {
+                        let inner = self.on_incoming_bytes(
+                            now,
+                            ingress_transport,
+                            ingress_link,
+                            &full_bytes,
+                        );
+                        outcome.events.extend(inner.events);
+                        outcome.outbound.extend(inner.outbound);
+                        return outcome;
+                    }
                 }
             }
             self.maybe_relay(
@@ -839,7 +845,7 @@ impl MeshRouter {
             } else {
                 let mut frag_id = [0u8; 8];
                 OsRng.fill_bytes(&mut frag_id);
-                let chunk_cap = max_mtu.saturating_sub(32).max(24);
+                let chunk_cap = max_mtu.saturating_sub(38).max(24);
                 for chunk in split_into_fragments(&encoded, chunk_cap, frag_id) {
                     let frag_pkt = Packet::new(
                         MessageType::Fragment,
@@ -1129,5 +1135,79 @@ mod tests {
         }
         assert!(discovered_alice, "stats: {:?}", rx_demod.stats);
         assert!(got_chat, "stats: {:?}", rx_demod.stats);
+    }
+
+    #[test]
+    fn compressed_fragment_reassembles_and_respects_mtu() {
+        let mut alice = MeshRouter::new(Identity::generate("alice"));
+        let mut bob = MeshRouter::new(Identity::generate("bob"));
+        alice.set_mode(TransportMode::SoundOnly);
+        bob.set_mode(TransportMode::SoundOnly);
+
+        // Build a real public chat packet whose bytes compress with LZ4 when fragmented.
+        let mut msg = "a".repeat(220);
+        msg.push_str("end!");
+        let chat = ChatPayload {
+            msg_id: [1, 2, 3, 4, 5, 6, 7, 8],
+            channel: "#mesh".into(),
+            nick: "alice".into(),
+            text: msg.clone(),
+        };
+        let mut inner_pkt = Packet::new(
+            MessageType::ChannelChat,
+            alice.identity.peer_id,
+            None,
+            500,
+            chat.to_bytes(),
+        );
+        // Disable outer LZ4 so the inner bytes stay large enough to split into compressible fragments.
+        inner_pkt.flags.set(PacketFlags::COMPRESSED_LZ4, false);
+        inner_pkt.payload = chat.to_bytes();
+        inner_pkt.sign(&alice.identity);
+        let inner = inner_pkt.encode();
+        let chunks =
+            split_into_fragments(&inner, TransportKind::Sound.max_frame_bytes() - 38, [7; 8]);
+        assert!(chunks.len() >= 2);
+        let mut saw_compressed = false;
+        let mut got_msg = false;
+        for chunk in &chunks {
+            let pkt = Packet::new(
+                MessageType::Fragment,
+                alice.identity.peer_id,
+                Some(bob.identity.peer_id),
+                500,
+                chunk.to_bytes(),
+            );
+            saw_compressed |= pkt.flags.contains(PacketFlags::COMPRESSED_LZ4);
+            let encoded = pkt.encode();
+            assert!(
+                encoded.len() <= TransportKind::Sound.max_frame_bytes(),
+                "fragment {} exceeded Sound MTU: {}",
+                chunk.index,
+                encoded.len()
+            );
+            let out = bob.on_incoming_bytes(501, TransportKind::Sound, None, &encoded);
+            for ev in out.events {
+                if let RouterEvent::ChannelMessage { text, .. } = ev {
+                    got_msg = text == msg;
+                }
+            }
+        }
+        assert!(saw_compressed, "expected test fragment to be LZ4-compressed");
+        assert!(got_msg, "expected compressed fragments to reassemble");
+
+        // Verify router also fragments addressed packets within MTU for Sound.
+        for f in bob.send_announce(500) {
+            alice.on_incoming_bytes(500, TransportKind::Sound, None, &f.bytes);
+        }
+        let pm = alice.send_private(502, bob.identity.peer_id, "hello world via fragmented sound!");
+        assert!(pm.outbound.len() >= 2);
+        for f in &pm.outbound {
+            assert!(
+                f.bytes.len() <= TransportKind::Sound.max_frame_bytes(),
+                "PM fragment exceeded Sound MTU: {}",
+                f.bytes.len()
+            );
+        }
     }
 }

@@ -172,7 +172,11 @@ impl FastDemodulator {
     }
 
     pub fn is_receiving(&self) -> bool {
-        !matches!(self.state, State::WaitWake { .. })
+        match self.state {
+            State::WaitWake { .. } => false,
+            State::WaitWakeEnd { steps } => steps <= 24,
+            State::Collect { .. } | State::Body { .. } => true,
+        }
     }
 
     pub fn reset(&mut self) {
@@ -210,9 +214,16 @@ impl FastDemodulator {
                     if self.pos + n > self.buf.len() {
                         break;
                     }
-                    if steps < 45 && self.hears_wake() {
+                    if self.hears_wake() {
                         self.pos += step;
-                        self.state = State::WaitWakeEnd { steps: steps + 1 };
+                        if steps < 45 {
+                            self.state = State::WaitWakeEnd { steps: steps + 1 };
+                        } else if steps == 45 {
+                            self.stats.last_event = "Ignored steady tone".into();
+                            self.state = State::WaitWakeEnd { steps: 46 };
+                        }
+                    } else if steps >= 45 {
+                        self.restart(self.pos);
                     } else {
                         self.state = State::Collect {
                             start: self.pos.saturating_sub(n * 2),
@@ -246,8 +257,8 @@ impl FastDemodulator {
                 }
                 State::Body { at, len, weights } => {
                     let count = body_symbols(len);
-                    // Room for clock drift: up to 0.5 % of the frame, plus one symbol.
-                    if self.buf.len() < at + count * n + count * n / 200 + n {
+                    // Room for clock drift: up to 1 % of the frame, plus one symbol.
+                    if self.buf.len() < at + count * n + count * n / 100 + n {
                         break;
                     }
                     let (bytes, quality, end) = self.read_symbols(at, count, n, &weights);
@@ -269,7 +280,7 @@ impl FastDemodulator {
         let keep = match self.state {
             State::Collect { start } => start.min(self.pos),
             // read_symbols looks slightly before the symbol.
-            State::Body { at, .. } => at - n,
+            State::Body { at, .. } => at.saturating_sub(n),
             _ => self.pos,
         };
         if keep > 4096 {
@@ -292,7 +303,8 @@ impl FastDemodulator {
             .flatten()
             .map(|f| goertzel_power(slice, self.sample_rate, *f))
             .sum();
-        wake > 1e-8 && wake > sum / 16.0 * 3.0
+        let mean_sq = slice.iter().map(|s| s * s).sum::<f32>() / slice.len().max(1) as f32;
+        wake > 1e-7 && wake > sum / 16.0 * 3.0 && wake > mean_sq * 0.01
     }
 
     /// Tone powers of the symbol at `at`, skipping its edges where the previous echo is loudest.

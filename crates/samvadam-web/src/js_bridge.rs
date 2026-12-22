@@ -23,7 +23,11 @@ mod wasm {
     function ensureAudioCtx() {
       if (!state.audioCtx) {
         const Ctx = window.AudioContext || window.webkitAudioContext;
-        state.audioCtx = new Ctx({ sampleRate: 48000 });
+        try {
+          state.audioCtx = new Ctx({ sampleRate: 48000 });
+        } catch (_) {
+          state.audioCtx = new Ctx();
+        }
       }
       if (state.audioCtx.state === "suspended") {
         state.audioCtx.resume().catch(() => {});
@@ -100,7 +104,8 @@ mod wasm {
       src.buffer = buf;
       src.connect(ctx.destination);
       const durationMs = (samples.length / sr) * 1000;
-      state.txUntilMs = performance.now() + durationMs + 220;
+      const latencyMs = Math.min(500, ((ctx.outputLatency || 0) + (ctx.baseLatency || 0)) * 1000);
+      state.txUntilMs = performance.now() + durationMs + Math.max(220, latencyMs + 150);
       src.start();
     }
 
