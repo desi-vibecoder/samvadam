@@ -21,6 +21,19 @@ impl SoundTxQueue {
         self.frames.push_back(frame);
     }
 
+    /// Removes any queued frame matching `is_same_kind` and appends `frame`, keeping only the
+    /// newest copy instead of stacking redundant airtime. Returns the number of replaced frames.
+    pub fn replace_matching<F>(&mut self, frame: Vec<u8>, mut is_same_kind: F) -> usize
+    where
+        F: FnMut(&[u8]) -> bool,
+    {
+        let before = self.frames.len();
+        self.frames.retain(|f| !is_same_kind(f));
+        let replaced = before - self.frames.len();
+        self.frames.push_back(frame);
+        replaced
+    }
+
     pub fn len(&self) -> usize {
         self.frames.len()
     }
@@ -117,5 +130,19 @@ mod tests {
         }
         let at = sent_at.expect("must send eventually");
         assert!((30_000.0..32_000.0).contains(&at), "{at}");
+    }
+
+    #[test]
+    fn replace_matching_drops_stale_frames_and_keeps_others() {
+        let mut q = SoundTxQueue::default();
+        q.push(vec![1, 10]); // announce 1
+        q.push(vec![2, 20]); // chat
+        q.push(vec![1, 11]); // announce 2
+        let replaced = q.replace_matching(vec![1, 12], |f| f[0] == 1);
+        assert_eq!(replaced, 2);
+        assert_eq!(q.len(), 2);
+        assert_eq!(q.poll(0.0, false, 0.0), Some(vec![2, 20]));
+        assert_eq!(q.poll(0.0, false, 0.0), Some(vec![1, 12]));
+        assert_eq!(q.poll(0.0, false, 0.0), None);
     }
 }
