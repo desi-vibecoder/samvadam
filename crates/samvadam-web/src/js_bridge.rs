@@ -9,10 +9,20 @@ mod wasm {
 
     const state = {
       audioCtx: null,
+      audioCtxWatched: false,
+      audioSessionWatched: false,
       micStream: null,
       micSource: null,
       processor: null,
+      muteGain: null,
+      micWanted: false,
+      micOpening: false,
+      onSamples: null,
+      onStatus: null,
+      onMicState: null,
+      txStartTimer: null,
       txUntilMs: 0,
+      logger: null,
       rtcPeers: new Map(), // id -> { pc, dc }
       pendingPc: null,
       pendingId: null,
@@ -20,19 +30,134 @@ mod wasm {
       qrStream: null,
     };
 
+    function errText(e) {
+      if (!e) return "unknown error";
+      if (e.name && e.message) return e.name + ": " + e.message;
+      return e.message ? e.message : String(e);
+    }
+
+    function vlog(tag, msg) {
+      try {
+        console.log("[samvadam][" + tag + "] " + msg);
+      } catch (_) {}
+      if (state.logger) {
+        try { state.logger(tag, msg); } catch (_) {}
+      }
+    }
+
+    export function set_debug_logger(cb) {
+      state.logger = cb;
+    }
+
+    function isIOS() {
+      if (typeof navigator === "undefined") return false;
+      const ua = navigator.userAgent || "";
+      return /iPad|iPhone|iPod/.test(ua) ||
+        (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+    }
+
+    function sessionInfo() {
+      if (typeof navigator === "undefined" || !("audioSession" in navigator)) {
+        return "none";
+      }
+      try {
+        return navigator.audioSession.type + "/" + navigator.audioSession.state;
+      } catch (e) {
+        return "err:" + errText(e);
+      }
+    }
+
+    function setAudioSessionType(type) {
+      if (typeof navigator === "undefined" || !("audioSession" in navigator)) {
+        return null;
+      }
+      try {
+        const prev = navigator.audioSession.type;
+        if (prev !== type) {
+          navigator.audioSession.type = type;
+          vlog("AUDIO", "audioSession.type: " + prev + " -> " + navigator.audioSession.type + " (state=" + navigator.audioSession.state + ")");
+        }
+        return navigator.audioSession.type;
+      } catch (e) {
+        vlog("ERR", "audioSession.type=" + type + " failed: " + errText(e));
+        return null;
+      }
+    }
+
+    export function env_summary() {
+      const ua = typeof navigator !== "undefined" ? (navigator.userAgent || "") : "";
+      const ctxInfo = state.audioCtx
+        ? state.audioCtx.state + "@" + state.audioCtx.sampleRate + "Hz"
+        : "uninitialized";
+      return "ios=" + isIOS() +
+        " secure=" + !!window.isSecureContext +
+        " audioSession=" + sessionInfo() +
+        " ctx=" + ctxInfo +
+        " ua=" + ua.slice(0, 120);
+    }
+
+    export async function copy_text(text) {
+      try {
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          await navigator.clipboard.writeText(text);
+          return true;
+        }
+      } catch (_) {}
+      try {
+        const ta = document.createElement("textarea");
+        ta.value = text;
+        ta.setAttribute("readonly", "");
+        ta.style.position = "fixed";
+        ta.style.left = "-9999px";
+        document.body.appendChild(ta);
+        ta.select();
+        const ok = document.execCommand("copy");
+        document.body.removeChild(ta);
+        return !!ok;
+      } catch (_) {
+        return false;
+      }
+    }
+
     function ensureAudioCtx() {
       if (!state.audioCtx) {
         const Ctx = window.AudioContext || window.webkitAudioContext;
         try {
           state.audioCtx = new Ctx({ sampleRate: 48000 });
-        } catch (_) {
+        } catch (e) {
+          vlog("AUDIO", "AudioContext(48k) rejected (" + errText(e) + "), using default rate");
           state.audioCtx = new Ctx();
         }
+        const ctx = state.audioCtx;
+        vlog("AUDIO", "AudioContext created: state=" + ctx.state + " sr=" + ctx.sampleRate +
+          " baseLat=" + (ctx.baseLatency || 0).toFixed(3) +
+          " outLat=" + (ctx.outputLatency || 0).toFixed(3) +
+          " session=" + sessionInfo());
       }
-      if (state.audioCtx.state === "suspended") {
-        state.audioCtx.resume().catch(() => {});
+      const ctx = state.audioCtx;
+      if (!state.audioCtxWatched) {
+        state.audioCtxWatched = true;
+        ctx.addEventListener("statechange", () => {
+          vlog("AUDIO", "AudioContext state -> " + ctx.state + " (" + ctx.sampleRate + "Hz, session=" + sessionInfo() + ")");
+        });
       }
-      return state.audioCtx;
+      if (!state.audioSessionWatched && typeof navigator !== "undefined" && "audioSession" in navigator) {
+        state.audioSessionWatched = true;
+        try {
+          navigator.audioSession.addEventListener("statechange", () => {
+            vlog("AUDIO", "audioSession statechange -> " + sessionInfo());
+          });
+        } catch (_) {}
+      }
+      if (ctx.state !== "running") {
+        const prev = ctx.state;
+        ctx.resume().then(() => {
+          vlog("AUDIO", "AudioContext.resume(): " + prev + " -> " + ctx.state);
+        }).catch((e) => {
+          vlog("ERR", "AudioContext.resume() failed: " + errText(e));
+        });
+      }
+      return ctx;
     }
 
     export function audio_sample_rate() {
@@ -40,17 +165,63 @@ mod wasm {
       return ctx.sampleRate || 48000;
     }
 
-    export async function start_audio_input(onSamples, onStatus) {
+    function releaseMicNodes(keepWanted) {
+      if (state.processor) {
+        try {
+          state.processor.onaudioprocess = null;
+          state.processor.disconnect();
+        } catch (_) {}
+        state.processor = null;
+      }
+      if (state.micSource) {
+        try { state.micSource.disconnect(); } catch (_) {}
+        state.micSource = null;
+      }
+      if (state.muteGain) {
+        try { state.muteGain.disconnect(); } catch (_) {}
+        state.muteGain = null;
+      }
+      if (state.micStream) {
+        state.micStream.getTracks().forEach((t) => {
+          try {
+            t.onended = null;
+            t.stop();
+          } catch (_) {}
+        });
+        state.micStream = null;
+      }
+      if (!keepWanted) {
+        state.micWanted = false;
+        state.micOpening = false;
+        if (isIOS()) {
+          // Flip playback -> auto so iOS releases play-and-record ("In a Call") immediately.
+          setAudioSessionType("playback");
+          setAudioSessionType("auto");
+        }
+      }
+    }
+
+    async function openMicStream() {
+      if (state.micStream) {
+        return true;
+      }
+      if (state.micOpening) {
+        return false;
+      }
+      if (!window.isSecureContext) {
+        const msg = "Browsers allow the microphone only on the https site. Wi-Fi chat works here.";
+        if (state.onStatus) state.onStatus(msg);
+        vlog("ERR", msg);
+        return false;
+      }
+      state.micOpening = true;
       try {
-        const ctx = ensureAudioCtx();
-        if (state.micStream) {
-          onStatus("Listening @ " + ctx.sampleRate + " Hz (AUD+ULT)");
-          return true;
+        // Ensure iOS is not pinned to "playback" before requesting the mic.
+        if (isIOS()) {
+          setAudioSessionType("auto");
         }
-        if (!window.isSecureContext) {
-          onStatus("Browsers allow the microphone only on the https site. Wi-Fi chat works here.");
-          return false;
-        }
+        ensureAudioCtx();
+        vlog("AUDIO", "getUserMedia() requesting raw mic (session=" + sessionInfo() + ")");
         const stream = await navigator.mediaDevices.getUserMedia({
           audio: {
             echoCancellation: false,
@@ -58,13 +229,36 @@ mod wasm {
             autoGainControl: false,
           }
         });
+        if (!state.micWanted || audio_is_tx_active()) {
+          stream.getTracks().forEach((t) => { try { t.stop(); } catch (_) {} });
+          vlog("AUDIO", "mic opened while stopped or transmitting; released immediately");
+          return false;
+        }
+        const ctx = ensureAudioCtx();
         state.micStream = stream;
+        const tracks = stream.getAudioTracks();
+        if (tracks.length > 0) {
+          const track = tracks[0];
+          const s = track.getSettings ? track.getSettings() : {};
+          vlog("AUDIO", "mic ready: label='" + (track.label || "?") + "' state=" + track.readyState +
+            " sr=" + s.sampleRate + " ch=" + s.channelCount +
+            " ec=" + s.echoCancellation + " ns=" + s.noiseSuppression + " agc=" + s.autoGainControl +
+            " ctx=" + ctx.state + "@" + ctx.sampleRate + "Hz session=" + sessionInfo());
+          track.onended = () => {
+            vlog("AUDIO", "mic track ended unexpectedly (session=" + sessionInfo() + ")");
+            if (state.micStream === stream) {
+              releaseMicNodes(false);
+              if (state.onStatus) state.onStatus("Mic ended by OS — tap Listen Mic");
+              if (state.onMicState) state.onMicState(false);
+            }
+          };
+        }
         state.micSource = ctx.createMediaStreamSource(stream);
         const proc = ctx.createScriptProcessor(1024, 1, 1);
         proc.onaudioprocess = (ev) => {
-          if (performance.now() < state.txUntilMs) return;
+          if (state.txStartTimer || performance.now() < state.txUntilMs) return;
           const ch = ev.inputBuffer.getChannelData(0);
-          onSamples(ch);
+          if (state.onSamples) state.onSamples(ch);
         };
         const muteGain = ctx.createGain();
         muteGain.gain.value = 0;
@@ -72,41 +266,100 @@ mod wasm {
         proc.connect(muteGain);
         muteGain.connect(ctx.destination);
         state.processor = proc;
-        onStatus("Listening @ " + ctx.sampleRate + " Hz (AUD+ULT)");
+        state.muteGain = muteGain;
+        const msg = "Listening @ " + ctx.sampleRate + " Hz (FAST+AUD+ULT)";
+        if (state.onStatus) state.onStatus(msg);
         return true;
       } catch (e) {
-        onStatus("Mic error: " + (e && e.message ? e.message : String(e)));
+        const msg = "Mic error: " + errText(e);
+        vlog("ERR", msg);
+        if (state.onStatus) state.onStatus(msg);
+        state.micWanted = false;
+        if (state.onMicState) state.onMicState(false);
         return false;
+      } finally {
+        state.micOpening = false;
       }
     }
 
-    export function stop_audio_input() {
-      if (state.processor) {
-        try { state.processor.disconnect(); } catch (_) {}
-        state.processor = null;
-      }
-      if (state.micSource) {
-        try { state.micSource.disconnect(); } catch (_) {}
-        state.micSource = null;
-      }
+    export async function start_audio_input(onSamples, onStatus, onMicState) {
+      state.onSamples = onSamples;
+      state.onStatus = onStatus;
+      state.onMicState = onMicState;
+      state.micWanted = true;
       if (state.micStream) {
-        state.micStream.getTracks().forEach((t) => t.stop());
-        state.micStream = null;
+        const ctx = ensureAudioCtx();
+        onStatus("Listening @ " + ctx.sampleRate + " Hz (FAST+AUD+ULT)");
+        return true;
+      }
+      return await openMicStream();
+    }
+
+    export function stop_audio_input() {
+      vlog("AUDIO", "stop_audio_input (ios=" + isIOS() + ")");
+      releaseMicNodes(false);
+    }
+
+    export function audio_is_tx_active() {
+      return !!state.txStartTimer || performance.now() < state.txUntilMs;
+    }
+
+    export function resume_mic_if_paused() {
+      if (state.micWanted && !state.micStream && !state.micOpening && !audio_is_tx_active()) {
+        vlog("AUDIO", "reopening mic after TX burst");
+        openMicStream();
       }
     }
 
     export function play_audio_pcm(samples, sampleRate) {
+      // Copy immediately because wasm-bindgen slice views become invalid after this call returns.
+      const copy = new Float32Array(samples);
       const ctx = ensureAudioCtx();
       const sr = sampleRate || ctx.sampleRate || 48000;
-      const buf = ctx.createBuffer(1, samples.length, sr);
-      buf.copyToChannel(samples, 0);
-      const src = ctx.createBufferSource();
-      src.buffer = buf;
-      src.connect(ctx.destination);
-      const durationMs = (samples.length / sr) * 1000;
+      const durationMs = (copy.length / sr) * 1000;
       const latencyMs = Math.min(500, ((ctx.outputLatency || 0) + (ctx.baseLatency || 0)) * 1000);
-      state.txUntilMs = performance.now() + durationMs + Math.max(220, latencyMs + 150);
-      src.start();
+      const tailMs = Math.max(220, latencyMs + 150);
+      // On iOS Safari, keeping getUserMedia open while playing routes AudioContext to the earpiece
+      // and shows "In a Call" in Control Center. Release the mic for TX and switch to playback.
+      const flipForSpeaker = isIOS() && !!state.micStream;
+      const switchDelayMs = flipForSpeaker ? 350 : 0;
+      const totalMs = switchDelayMs + durationMs + tailMs;
+      state.txUntilMs = performance.now() + totalMs;
+
+      const startBuffer = () => {
+        state.txStartTimer = null;
+        try {
+          const activeCtx = ensureAudioCtx();
+          const buf = activeCtx.createBuffer(1, copy.length, sr);
+          buf.copyToChannel(copy, 0);
+          const src = activeCtx.createBufferSource();
+          src.buffer = buf;
+          src.connect(activeCtx.destination);
+          src.onended = () => {
+            vlog("AUDIO", "TX playback ended (ctx=" + activeCtx.state + " session=" + sessionInfo() + ")");
+          };
+          src.start();
+          vlog("AUDIO", "TX started: " + copy.length + " samples (" + (durationMs / 1000).toFixed(2) +
+            "s @ " + sr + "Hz) ctx=" + activeCtx.state + " session=" + sessionInfo() +
+            " iosFlip=" + flipForSpeaker + " tail=" + Math.round(tailMs) + "ms");
+        } catch (e) {
+          vlog("ERR", "TX playback error: " + errText(e));
+        }
+      };
+
+      if (flipForSpeaker) {
+        releaseMicNodes(true);
+        setAudioSessionType("playback");
+        vlog("AUDIO", "iOS TX: released mic, switched to playback, waiting " + switchDelayMs + "ms for speaker route");
+        if (state.txStartTimer) clearTimeout(state.txStartTimer);
+        state.txStartTimer = setTimeout(startBuffer, switchDelayMs);
+      } else {
+        if (isIOS()) {
+          setAudioSessionType("playback");
+        }
+        startBuffer();
+      }
+      return totalMs;
     }
 
     function waitIceComplete(pc, timeoutMs = 1500) {
@@ -117,12 +370,14 @@ mod wasm {
         }
         const timer = setTimeout(() => {
           pc.removeEventListener("icegatheringstatechange", onChange);
+          vlog("WIFI", "ICE gathering timed out after " + timeoutMs + "ms (state=" + pc.iceGatheringState + ")");
           resolve();
         }, timeoutMs);
         function onChange() {
           if (pc.iceGatheringState === "complete") {
             clearTimeout(timer);
             pc.removeEventListener("icegatheringstatechange", onChange);
+            vlog("WIFI", "ICE gathering complete");
             resolve();
           }
         }
@@ -132,7 +387,11 @@ mod wasm {
 
     function watchConnection(pc, onStatus) {
       pc.addEventListener("connectionstatechange", () => {
+        vlog("WIFI", "WebRTC connectionState -> " + pc.connectionState);
         if (pc.connectionState === "failed") onStatus("failed");
+      });
+      pc.addEventListener("iceconnectionstatechange", () => {
+        vlog("WIFI", "WebRTC iceConnectionState -> " + pc.iceConnectionState);
       });
     }
 
@@ -170,11 +429,16 @@ mod wasm {
       dc.binaryType = "arraybuffer";
       dc.onopen = () => {
         state.rtcPeers.set(peerId, { pc, dc });
+        vlog("WIFI", "DataChannel open: " + peerId + " (total=" + state.rtcPeers.size + ")");
         onStatus("open:" + state.rtcPeers.size);
       };
       dc.onclose = () => {
         state.rtcPeers.delete(peerId);
+        vlog("WIFI", "DataChannel closed: " + peerId + " (total=" + state.rtcPeers.size + ")");
         onStatus("open:" + state.rtcPeers.size);
+      };
+      dc.onerror = (ev) => {
+        vlog("ERR", "DataChannel error (" + peerId + "): " + (ev && ev.message ? ev.message : "unknown"));
       };
       dc.onmessage = (ev) => {
         if (ev.data instanceof ArrayBuffer) {
@@ -256,6 +520,7 @@ mod wasm {
       }
       try {
         onStatus("Scanning for Samvadam BLE mesh peers...");
+        vlog("BLE", "requestDevice() for " + SAMVADAM_BLE_SERVICE);
         const device = await navigator.bluetooth.requestDevice({
           filters: [{ services: [SAMVADAM_BLE_SERVICE] }],
         });
@@ -274,20 +539,24 @@ mod wasm {
         await rxChar.startNotifications();
         device.addEventListener("gattserverdisconnected", () => {
           state.bleDevices = state.bleDevices.filter((d) => d.linkId !== linkId);
+          vlog("BLE", "disconnected: " + linkId + " (left=" + state.bleDevices.length + ")");
           onStatus("BLE peers: " + state.bleDevices.length);
         });
         state.bleDevices.push({ linkId, device, txChar });
+        vlog("BLE", "connected: " + (device.name || linkId) + " wnr=" + !!(txChar.properties && txChar.properties.writeWithoutResponse));
         onStatus("BLE connected: " + (device.name || linkId) + " (total " + state.bleDevices.length + ")");
         return true;
       } catch (e) {
-        onStatus("BLE: " + (e && e.message ? e.message : String(e)));
+        vlog("ERR", "BLE connect failed: " + errText(e));
+        onStatus("BLE: " + errText(e));
         return false;
       }
     }
 
     // A device refuses a second write while one is still running, so writes take turns.
     export function ble_broadcast(bytes) {
-      state.bleTurn = (state.bleTurn || Promise.resolve()).then(() => ble_write_all(bytes));
+      const copy = bytes.slice();
+      state.bleTurn = (state.bleTurn || Promise.resolve()).then(() => ble_write_all(copy));
       return state.bleTurn;
     }
 
@@ -299,7 +568,10 @@ mod wasm {
           } else {
             await entry.txChar.writeValue(bytes);
           }
-        } catch (_) {}
+          vlog("BLE", "TX " + bytes.length + "B -> " + entry.linkId);
+        } catch (e) {
+          vlog("ERR", "BLE write failed (" + entry.linkId + ", " + bytes.length + "B): " + errText(e));
+        }
       }
     }
 
@@ -332,7 +604,7 @@ mod wasm {
         };
         requestAnimationFrame(tick);
       } catch (e) {
-        onError("Camera error: " + (e && e.message ? e.message : String(e)));
+        onError("Camera error: " + errText(e));
       }
     }
 
@@ -344,13 +616,20 @@ mod wasm {
     }
     "#)]
     extern "C" {
+        pub fn set_debug_logger(cb: &js_sys::Function);
+        pub fn env_summary() -> String;
+        pub fn copy_text(text: &str) -> js_sys::Promise;
+
         pub fn audio_sample_rate() -> f32;
         pub fn start_audio_input(
             on_samples: &js_sys::Function,
             on_status: &js_sys::Function,
+            on_mic_state: &js_sys::Function,
         ) -> js_sys::Promise;
         pub fn stop_audio_input();
-        pub fn play_audio_pcm(samples: &[f32], sample_rate: f32);
+        pub fn audio_is_tx_active() -> bool;
+        pub fn resume_mic_if_paused();
+        pub fn play_audio_pcm(samples: &[f32], sample_rate: f32) -> f64;
 
         pub fn ws_blocked_by_https(url: &str) -> bool;
         pub fn own_relay_url() -> js_sys::Promise;

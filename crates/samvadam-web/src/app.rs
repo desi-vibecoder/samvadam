@@ -6,7 +6,7 @@ use samvadam_core::acoustic::{
 };
 use samvadam_core::fragment::{FragmentChunk, Reassembler};
 use samvadam_core::{
-    parse_input, IrcCommand, MeshRouter, OutboundFrame, PeerId, PeerInfo, RouterEvent,
+    parse_input, IrcCommand, MeshRouter, OutboundFrame, Packet, PeerId, PeerInfo, RouterEvent,
     TransportKind, TransportMode, HELP_TEXT,
 };
 use std::collections::{HashMap, HashSet};
@@ -35,6 +35,14 @@ pub struct UiMessage {
     pub verified: bool,
     pub is_pm: bool,
     pub is_system: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct DebugLogEntry {
+    pub id: u64,
+    pub time: String,
+    pub tag: String,
+    pub text: String,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -90,6 +98,50 @@ fn format_clock(ts: u32) -> String {
     format!("{h:02}:{m:02}:{s:02}")
 }
 
+fn now_clock_ms() -> String {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let total_ms = js_sys::Date::now() as u64;
+        let ms = total_ms % 1000;
+        format!("{}.{ms:03}", format_clock((total_ms / 1000) as u32))
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        format_clock(now_secs())
+    }
+}
+
+fn summarize_packet(data: &[u8]) -> String {
+    if data.len() > 2 && data[0] == 0x53 && data[1] == 0x57 {
+        return format!("SDP-chirp {}B", data.len());
+    }
+    match Packet::decode(data) {
+        Ok(pkt) => {
+            let recip = pkt
+                .recipient
+                .map(|r| r.short_hex())
+                .unwrap_or_else(|| "*".into());
+            let mut extra = String::new();
+            if pkt.msg_type == samvadam_core::MessageType::Fragment {
+                if let Ok(raw) = pkt.decompressed_payload() {
+                    if let Some(ch) = FragmentChunk::from_bytes(&raw) {
+                        extra = format!(" frag={}/{}", ch.index + 1, ch.total);
+                    }
+                }
+            }
+            format!(
+                "{:?} {}B from=@{} to=@{} ttl={}{extra}",
+                pkt.msg_type,
+                data.len(),
+                pkt.sender.short_hex(),
+                recip,
+                pkt.ttl
+            )
+        }
+        Err(e) => format!("undecodable {}B ({e})", data.len()),
+    }
+}
+
 /// How often to announce ourselves. Over sound one announce lasts 4 to 10 s, so it is rare.
 #[cfg(target_arch = "wasm32")]
 const RADIO_ANNOUNCE_SECS: u32 = 30;
@@ -100,6 +152,7 @@ const SOUND_ANNOUNCE_SECS: u32 = 240;
 const SOUND_ANNOUNCE_ALONE_SECS: u32 = 60;
 /// Do not answer the same peer's sound announce more often than this.
 const ANNOUNCE_REPLY_SECS: u32 = 120;
+const MAX_DEBUG_LOGS: usize = 250;
 
 #[derive(Clone)]
 struct EngineHandles {
@@ -109,11 +162,18 @@ struct EngineHandles {
     announce_replies: Arc<Mutex<HashMap<PeerId, u32>>>,
     sdp_reassembler: Arc<Mutex<Reassembler>>,
     known_peers: Arc<Mutex<HashSet<PeerId>>>,
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    last_wait_log: Arc<Mutex<String>>,
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    last_mic_beat_ms: Arc<Mutex<f64>>,
     audio_profile: RwSignal<AcousticProfile>,
     sample_rate: RwSignal<f32>,
     messages: RwSignal<Vec<UiMessage>>,
     peers: RwSignal<Vec<UiPeer>>,
     next_msg_id: RwSignal<u64>,
+    debug_logs: RwSignal<Vec<DebugLogEntry>>,
+    next_log_id: RwSignal<u64>,
+    show_verbose: RwSignal<bool>,
     mode: RwSignal<TransportMode>,
     active_channel: RwSignal<String>,
     my_nick: RwSignal<String>,
@@ -132,7 +192,26 @@ struct EngineHandles {
 }
 
 impl EngineHandles {
+    fn vlog(&self, tag: &str, text: impl Into<String>) {
+        let id = self.next_log_id.get_untracked();
+        self.next_log_id.set(id + 1);
+        let entry = DebugLogEntry {
+            id,
+            time: now_clock_ms(),
+            tag: tag.to_string(),
+            text: text.into(),
+        };
+        self.debug_logs.update(|list| {
+            if list.len() >= MAX_DEBUG_LOGS {
+                let drop_n = list.len() - MAX_DEBUG_LOGS + 1;
+                list.drain(0..drop_n);
+            }
+            list.push(entry);
+        });
+    }
+
     fn push_system(&self, text: impl Into<String>) {
+        let text = text.into();
         let id = self.next_msg_id.get_untracked();
         self.next_msg_id.set(id + 1);
         let ts = now_secs();
@@ -142,7 +221,7 @@ impl EngineHandles {
             time: format_clock(ts),
             sender: "*".into(),
             channel: ch,
-            text: text.into(),
+            text,
             transport_tag: "SYS".into(),
             hops: 0,
             verified: true,
@@ -173,10 +252,23 @@ impl EngineHandles {
             match ev {
                 RouterEvent::PeerUpdated(peer) => {
                     let is_new = self.known_peers.lock().unwrap().insert(peer.peer_id);
+                    let via: Vec<&str> =
+                        peer.transports_seen.iter().map(|t| t.short_tag()).collect();
+                    self.vlog(
+                        "ROUTER",
+                        format!(
+                            "peer {} {}@{} via=[{}] hops={} knows_us={} e2ee={}",
+                            if is_new { "NEW" } else { "UPD" },
+                            peer.nick,
+                            peer.peer_id.short_hex(),
+                            via.join(","),
+                            peer.hops,
+                            peer.knows_us,
+                            peer.e2ee_ready
+                        ),
+                    );
                     self.sync_peers();
                     if is_new {
-                        let via: Vec<&str> =
-                            peer.transports_seen.iter().map(|t| t.short_tag()).collect();
                         self.push_system(format!(
                             "Discovered peer {}@{} via [{}] ({} hops)",
                             peer.nick,
@@ -197,6 +289,15 @@ impl EngineHandles {
                     verified,
                     timestamp,
                 } => {
+                    self.vlog(
+                        "RX",
+                        format!(
+                            "ChannelMessage {channel} from={nick}@{} via={} hops={hops} verified={verified} len={}",
+                            from.short_hex(),
+                            transport.short_tag(),
+                            text.len()
+                        ),
+                    );
                     let id = self.next_msg_id.get_untracked();
                     self.next_msg_id.set(id + 1);
                     self.messages.update(|list| {
@@ -227,9 +328,18 @@ impl EngineHandles {
                     forward_secret,
                     timestamp,
                 } => {
+                    let sec = if forward_secret { "FS" } else { "E2EE" };
+                    self.vlog(
+                        "RX",
+                        format!(
+                            "PrivateMessage[{sec}] from={nick}@{} via={} hops={hops} len={}",
+                            from.short_hex(),
+                            transport.short_tag(),
+                            text.len()
+                        ),
+                    );
                     let id = self.next_msg_id.get_untracked();
                     self.next_msg_id.set(id + 1);
-                    let sec = if forward_secret { "FS" } else { "E2EE" };
                     let ch = self.active_channel.get_untracked();
                     self.messages.update(|list| {
                         list.push(UiMessage {
@@ -247,9 +357,13 @@ impl EngineHandles {
                     });
                 }
                 RouterEvent::DeliveryAck { from, .. } => {
+                    self.vlog("ROUTER", format!("DeliveryAck from=@{}", from.short_hex()));
                     self.push_system(format!("Delivered encrypted PM to @{}", from.short_hex()));
                 }
-                RouterEvent::SystemNotice(msg) => self.push_system(msg),
+                RouterEvent::SystemNotice(msg) => {
+                    self.vlog("SYS", &msg);
+                    self.push_system(msg);
+                }
             }
         }
         self.dispatch_outbound(outcome.outbound);
@@ -266,11 +380,23 @@ impl EngineHandles {
             let mut replies = self.announce_replies.lock().unwrap();
             if let Some(last) = replies.get(&peer.peer_id) {
                 if now.saturating_sub(*last) < ANNOUNCE_REPLY_SECS {
+                    self.vlog(
+                        "ROUTER",
+                        format!(
+                            "skip announce reply to @{} (cooldown {}s)",
+                            peer.peer_id.short_hex(),
+                            ANNOUNCE_REPLY_SECS - now.saturating_sub(*last)
+                        ),
+                    );
                     return;
                 }
             }
             replies.insert(peer.peer_id, now);
         }
+        self.vlog(
+            "ROUTER",
+            format!("answering sound announce from @{}", peer.peer_id.short_hex()),
+        );
         self.send_announce_on(&[TransportKind::Sound]);
     }
 
@@ -278,42 +404,72 @@ impl EngineHandles {
     #[cfg(target_arch = "wasm32")]
     fn pump_sound(&self) {
         let now_ms = js_sys::Date::now();
-        let receiving =
-            self.mic_listening.get_untracked() && self.demod.lock().unwrap().is_receiving();
+        let tx_active = js_bridge::audio_is_tx_active();
+        let (receiving, busy_detail) = {
+            let d = self.demod.lock().unwrap();
+            let on = self.mic_listening.get_untracked() && !tx_active;
+            let f = on && d.fast.is_receiving();
+            let a = on && d.audible.is_receiving();
+            let u = on && d.ultrasonic.is_receiving();
+            (f || a || u, format!("F={f} A={a} U={u}"))
+        };
         let (frame, waiting, sending, playing) = {
             let mut q = self.sound_queue.lock().unwrap();
-            let frame = q.poll(now_ms, receiving, js_sys::Math::random() * 700.0);
-            let playing = q.is_playing(now_ms);
+            let frame = if tx_active {
+                None
+            } else {
+                q.poll(now_ms, receiving, js_sys::Math::random() * 700.0)
+            };
+            let playing = tx_active || q.is_playing(now_ms);
             (frame, q.len(), !q.is_empty() || playing, playing)
         };
         if let Some(bytes) = frame {
             let sr = js_bridge::audio_sample_rate();
             self.sample_rate.set(sr);
             let profile = self.audio_profile.get_untracked();
+            let summary = summarize_packet(&bytes);
             let pcm = AcousticModulator::new(AcousticConfig::new(sr, profile)).modulate(&bytes);
             let secs = pcm.len() as f64 / sr as f64;
             self.demod.lock().unwrap().reset();
-            js_bridge::play_audio_pcm(&pcm, sr);
+            let total_ms = js_bridge::play_audio_pcm(&pcm, sr);
             self.sound_queue
                 .lock()
                 .unwrap()
-                .sent_until(now_ms + secs * 1000.0, js_sys::Math::random() * 2000.0);
+                .sent_until(now_ms + total_ms, js_sys::Math::random() * 2000.0);
+            self.last_wait_log.lock().unwrap().clear();
             let more = if waiting > 0 {
                 format!(", {waiting} waiting")
             } else {
                 String::new()
             };
+            self.vlog(
+                "TX",
+                format!(
+                    "play SND {summary} profile={profile:?} sr={sr}Hz dur={secs:.2}s total={}ms waiting={waiting}",
+                    total_ms.round() as u32
+                ),
+            );
             self.sound_status
                 .set(format!("TX {}B ({secs:.1}s{more})", bytes.len()));
         } else if waiting > 0 && !playing {
             let reason = if receiving {
-                "channel busy"
+                format!("channel busy {busy_detail}")
             } else {
-                "waiting gap"
+                "waiting gap".to_string()
             };
             let msg = format!("TX queued ({waiting}, {reason})");
             if self.sound_status.get_untracked() != msg {
-                self.sound_status.set(msg);
+                self.sound_status.set(msg.clone());
+            }
+            let mut last = self.last_wait_log.lock().unwrap();
+            if *last != reason {
+                *last = reason.clone();
+                self.vlog("TX", format!("deferred {waiting} frame(s): {reason}"));
+            }
+        } else if waiting == 0 && !playing {
+            self.last_wait_log.lock().unwrap().clear();
+            if self.mic_listening.get_untracked() {
+                js_bridge::resume_mic_if_paused();
             }
         }
 
@@ -333,12 +489,14 @@ impl EngineHandles {
         let status = self.wifi_ws_status;
         if js_bridge::ws_blocked_by_https(&url) {
             let page = js_bridge::open_node_page(&url);
-            status.set(format!(
-                "browsers block this from an https page, chat at {page} instead"
-            ));
+            let msg = format!("browsers block this from an https page, chat at {page} instead");
+            self.vlog("WIFI", format!("WS blocked by https: {url} -> {page}"));
+            status.set(msg);
             return;
         }
+        self.vlog("WIFI", format!("WS connecting: {url} (auto={keep})"));
         let Ok(ws) = web_sys::WebSocket::new(&url) else {
+            self.vlog("ERR", format!("invalid WS URL: {url}"));
             status.set("Invalid WebSocket URL".into());
             return;
         };
@@ -346,6 +504,7 @@ impl EngineHandles {
 
         let h = self.clone();
         let on_open = Closure::wrap(Box::new(move |_: web_sys::Event| {
+            h.vlog("WIFI", "WS relay connected");
             status.set("Relay connected".into());
             h.router
                 .lock()
@@ -367,7 +526,15 @@ impl EngineHandles {
         on_msg.forget();
 
         let h = self.clone();
-        let on_close = Closure::wrap(Box::new(move |_: web_sys::CloseEvent| {
+        let on_err = Closure::wrap(Box::new(move |_: web_sys::ErrorEvent| {
+            h.vlog("ERR", "WS relay error");
+        }) as Box<dyn FnMut(web_sys::ErrorEvent)>);
+        ws.set_onerror(Some(on_err.as_ref().unchecked_ref()));
+        on_err.forget();
+
+        let h = self.clone();
+        let on_close = Closure::wrap(Box::new(move |ev: web_sys::CloseEvent| {
+            h.vlog("WIFI", format!("WS closed code={}", ev.code()));
             if h.wifi_peers_count.get_untracked() == 0 {
                 h.router
                     .lock()
@@ -393,6 +560,7 @@ impl EngineHandles {
 
     #[cfg(target_arch = "wasm32")]
     fn on_rtc_status(&self, msg: &str) {
+        self.vlog("WIFI", format!("RTC status: {msg}"));
         if msg == "failed" {
             self.pairing_status.set(
                 "Could not connect. Check that both devices are on the same hotspot, then create a new code.".into(),
@@ -426,26 +594,40 @@ impl EngineHandles {
             return;
         }
         for frame in frames {
+            let summary = summarize_packet(&frame.bytes);
             match frame.transport {
                 TransportKind::Sound => {
                     #[cfg(target_arch = "wasm32")]
                     let _ = js_bridge::audio_sample_rate();
-                    self.sound_queue.lock().unwrap().push(frame.bytes);
+                    let qlen = {
+                        let mut q = self.sound_queue.lock().unwrap();
+                        q.push(frame.bytes);
+                        q.len()
+                    };
+                    self.vlog("TX", format!("queued SND {summary} (q={qlen})"));
                 }
                 TransportKind::Wifi => {
                     #[cfg(target_arch = "wasm32")]
                     {
-                        let _ = js_bridge::webrtc_broadcast(&frame.bytes);
+                        let rtc_n = js_bridge::webrtc_broadcast(&frame.bytes);
+                        let mut ws_sent = false;
                         self.ws.with_value(|opt| {
                             if let Some(ws) = opt {
                                 if ws.ready_state() == web_sys::WebSocket::OPEN {
-                                    let _ = ws.send_with_u8_array(&frame.bytes);
+                                    ws_sent = ws.send_with_u8_array(&frame.bytes).is_ok();
                                 }
                             }
                         });
+                        self.vlog(
+                            "WIFI",
+                            format!("TX {summary} (rtc={rtc_n} ws={ws_sent})"),
+                        );
                     }
+                    #[cfg(not(target_arch = "wasm32"))]
+                    self.vlog("WIFI", format!("TX {summary}"));
                 }
                 TransportKind::Bluetooth => {
+                    self.vlog("BLE", format!("TX queued {summary}"));
                     #[cfg(target_arch = "wasm32")]
                     {
                         let bytes = frame.bytes.clone();
@@ -462,9 +644,22 @@ impl EngineHandles {
     }
 
     fn on_rx_bytes(&self, transport: TransportKind, link: Option<&str>, data: &[u8]) {
+        self.vlog(
+            "RX",
+            format!(
+                "{} {} {}",
+                transport.short_tag(),
+                link.unwrap_or("-"),
+                summarize_packet(data)
+            ),
+        );
         if transport == TransportKind::Sound && data.len() > 2 && data[0] == 0x53 && data[1] == 0x57
         {
             if let Some(chunk) = FragmentChunk::from_bytes(&data[2..]) {
+                self.vlog(
+                    "RX",
+                    format!("SDP chirp chunk {}/{}", chunk.index + 1, chunk.total),
+                );
                 if let Some(full) = self
                     .sdp_reassembler
                     .lock()
@@ -488,11 +683,15 @@ impl EngineHandles {
             r.set_transport_available(transport, true);
             r.on_incoming_bytes(now_secs(), transport, link, data)
         };
+        if outcome.events.is_empty() && outcome.outbound.is_empty() {
+            self.vlog("ROUTER", "frame produced no events (dup, self, fragment-wait, or decrypt skip)");
+        }
         self.apply_outcome(outcome);
     }
 
     fn send_announce(&self) {
         let frames = self.router.lock().unwrap().send_announce(now_secs());
+        self.vlog("ROUTER", format!("send_announce -> {} frame(s)", frames.len()));
         self.dispatch_outbound(frames);
     }
 
@@ -502,6 +701,10 @@ impl EngineHandles {
             .lock()
             .unwrap()
             .send_announce_on(now_secs(), kinds);
+        self.vlog(
+            "ROUTER",
+            format!("send_announce_on({kinds:?}) -> {} frame(s)", frames.len()),
+        );
         self.dispatch_outbound(frames);
     }
 
@@ -511,6 +714,7 @@ impl EngineHandles {
         }
         self.router.lock().unwrap().set_mode(new_mode);
         self.mode.set(new_mode);
+        self.vlog("SYS", format!("mode -> {:?}", new_mode));
         self.push_system(format!("Switched transport mode -> {}", new_mode.label()));
     }
 
@@ -598,6 +802,10 @@ pub fn App() -> impl IntoView {
     let input_text = RwSignal::new(String::new());
     let wipe_taps = RwSignal::new(0u8);
     let dm_target = RwSignal::new(Option::<PeerId>::None);
+    let debug_logs = RwSignal::new(Vec::<DebugLogEntry>::new());
+    let next_log_id = RwSignal::new(1u64);
+    let show_verbose = RwSignal::new(false);
+    let copy_label = RwSignal::new("Copy".to_string());
 
     #[cfg(target_arch = "wasm32")]
     ble_supported.set(js_bridge::ble_is_supported());
@@ -611,11 +819,16 @@ pub fn App() -> impl IntoView {
         announce_replies: Arc::new(Mutex::new(HashMap::new())),
         sdp_reassembler: Arc::new(Mutex::new(Reassembler::default())),
         known_peers: Arc::new(Mutex::new(HashSet::new())),
+        last_wait_log: Arc::new(Mutex::new(String::new())),
+        last_mic_beat_ms: Arc::new(Mutex::new(0.0)),
         audio_profile,
         sample_rate,
         messages,
         peers,
         next_msg_id,
+        debug_logs,
+        next_log_id,
+        show_verbose,
         mode,
         active_channel,
         my_nick,
@@ -631,6 +844,27 @@ pub fn App() -> impl IntoView {
         #[cfg(target_arch = "wasm32")]
         ws: StoredValue::new_local(None),
     };
+
+    #[cfg(target_arch = "wasm32")]
+    {
+        let h_log = handles.clone();
+        let on_js_log = Closure::wrap(Box::new(move |tag: String, msg: String| {
+            h_log.vlog(&tag, msg);
+        }) as Box<dyn FnMut(String, String)>);
+        js_bridge::set_debug_logger(on_js_log.as_ref().unchecked_ref());
+        on_js_log.forget();
+        handles.vlog("SYS", js_bridge::env_summary());
+    }
+    handles.vlog(
+        "SYS",
+        format!(
+            "booted {}@{} mode={:?} profile={:?}",
+            my_nick.get_untracked(),
+            my_peer_id.get_untracked(),
+            mode.get_untracked(),
+            audio_profile.get_untracked()
+        ),
+    );
 
     handles.push_system("Welcome to Samvadam — bitchat-inspired multi-transport mesh.");
     handles.push_system("Switch anytime between Sound (speaker/mic), Wi-Fi (hotspot WebRTC/relay), and Bluetooth (BLE). Type /help for IRC commands.");
@@ -673,6 +907,7 @@ pub fn App() -> impl IntoView {
         #[cfg(target_arch = "wasm32")]
         {
             if h_mic.mic_listening.get_untracked() {
+                h_mic.vlog("AUDIO", "user tapped Stop Mic");
                 js_bridge::stop_audio_input();
                 h_mic.mic_listening.set(false);
                 h_mic.audio_level.set(0.0);
@@ -682,24 +917,56 @@ pub fn App() -> impl IntoView {
             let sr = js_bridge::audio_sample_rate();
             h_mic.sample_rate.set(sr);
             *h_mic.demod.lock().unwrap() = DualAcousticDemodulator::new(sr);
+            *h_mic.last_mic_beat_ms.lock().unwrap() = 0.0;
+            h_mic.vlog("AUDIO", format!("user tapped Listen Mic (sr={sr}Hz)"));
 
             let h_samples = h_mic.clone();
             let last_ev = std::rc::Rc::new(std::cell::RefCell::new(String::new()));
             let on_samples = Closure::wrap(Box::new(move |arr: js_sys::Float32Array| {
                 let vec = arr.to_vec();
-                let (frames, status_update) = {
+                let peak = vec.iter().fold(0.0f32, |m, s| m.max(s.abs()));
+                let (frames, status_update, busy_flags, level) = {
                     let mut d = h_samples.demod.lock().unwrap();
                     let f = d.feed(&vec);
-                    h_samples.audio_level.set(d.last_signal_level);
+                    let lvl = d.last_signal_level;
+                    h_samples.audio_level.set(lvl);
                     let summary = d.stats_summary().unwrap_or_default();
                     let changed = !summary.is_empty() && *last_ev.borrow() != summary;
                     if changed {
                         *last_ev.borrow_mut() = summary.clone();
                     }
-                    (f, if changed { Some(summary) } else { None })
+                    let busy = (
+                        d.fast.is_receiving(),
+                        d.audible.is_receiving(),
+                        d.ultrasonic.is_receiving(),
+                    );
+                    (f, if changed { Some(summary) } else { None }, busy, lvl)
                 };
                 if let Some(st) = status_update {
+                    h_samples.vlog("RX", format!("modem: {st}"));
                     h_samples.sound_status.set(st);
+                }
+                let now_ms = js_sys::Date::now();
+                let beat_due = {
+                    let mut last = h_samples.last_mic_beat_ms.lock().unwrap();
+                    if now_ms - *last >= 3000.0 {
+                        *last = now_ms;
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if beat_due {
+                    h_samples.vlog(
+                        "AUDIO",
+                        format!(
+                            "mic alive: n={} peak={peak:.4} lvl={level:.2} busy(F/A/U)={}/{}/{}",
+                            vec.len(),
+                            busy_flags.0,
+                            busy_flags.1,
+                            busy_flags.2
+                        ),
+                    );
                 }
                 for frame in frames {
                     h_samples.on_rx_bytes(TransportKind::Sound, None, &frame);
@@ -711,14 +978,24 @@ pub fn App() -> impl IntoView {
                 h_stat.sound_status.set(msg);
             }) as Box<dyn FnMut(String)>);
 
+            let h_state = h_mic.clone();
+            let on_mic_state = Closure::wrap(Box::new(move |active: bool| {
+                h_state.mic_listening.set(active);
+                if !active {
+                    h_state.audio_level.set(0.0);
+                }
+            }) as Box<dyn FnMut(bool)>);
+
             let h_flag = h_mic.clone();
             wasm_bindgen_futures::spawn_local(async move {
                 let prom = js_bridge::start_audio_input(
                     on_samples.as_ref().unchecked_ref(),
                     on_status.as_ref().unchecked_ref(),
+                    on_mic_state.as_ref().unchecked_ref(),
                 );
                 on_samples.forget();
                 on_status.forget();
+                on_mic_state.forget();
                 if let Ok(val) = wasm_bindgen_futures::JsFuture::from(prom).await {
                     if val.as_bool().unwrap_or(false) {
                         h_flag.mic_listening.set(true);
@@ -749,9 +1026,36 @@ pub fn App() -> impl IntoView {
             }
             AcousticProfile::Ultrasonic => "Ultrasonic 4-FSK (16.1-17.6 kHz)",
         };
+        h_prof.vlog("AUDIO", format!("TX audio profile -> {next:?}"));
         h_prof.push_system(format!(
             "TX audio profile -> {label} (RX always listens for all three)"
         ));
+    };
+
+    let copy_verbose = move |_| {
+        let h_cp = engine.get_value();
+        #[cfg(target_arch = "wasm32")]
+        {
+            let mut text = format!("# {}\n", js_bridge::env_summary());
+            for entry in h_cp.debug_logs.get_untracked() {
+                text.push_str(&format!("{} [{}] {}\n", entry.time, entry.tag, entry.text));
+            }
+            let copy_sig = copy_label;
+            wasm_bindgen_futures::spawn_local(async move {
+                let ok = wasm_bindgen_futures::JsFuture::from(js_bridge::copy_text(&text))
+                    .await
+                    .ok()
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                copy_sig.set(if ok { "Copied!" } else { "Failed" }.into());
+                set_timeout(
+                    move || copy_sig.set("Copy".into()),
+                    std::time::Duration::from_secs(2),
+                );
+            });
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        let _ = (&h_cp, copy_label);
     };
 
     let trigger_announce = move |_| {
@@ -1155,12 +1459,20 @@ pub fn App() -> impl IntoView {
                     >"Bluetooth"</button>
                 </div>
 
-                <button class="wipe-btn" on:click=on_wipe_tap>
-                    {move || {
-                        let t = wipe_taps.get();
-                        if t == 0 { "Panic Wipe (3x)".into() } else { format!("Confirm Wipe ({t}/3)") }
-                    }}
-                </button>
+                <div class="topbar-actions">
+                    <button
+                        class=move || if show_verbose.get() { "verbose-btn active" } else { "verbose-btn" }
+                        on:click=move |_| show_verbose.update(|v| *v = !*v)
+                    >
+                        {move || format!("🐞 Verbose ({})", debug_logs.get().len())}
+                    </button>
+                    <button class="wipe-btn" on:click=on_wipe_tap>
+                        {move || {
+                            let t = wipe_taps.get();
+                            if t == 0 { "Panic Wipe (3x)".into() } else { format!("Confirm Wipe ({t}/3)") }
+                        }}
+                    </button>
+                </div>
             </header>
 
             <div class="main-grid">
@@ -1241,6 +1553,35 @@ pub fn App() -> impl IntoView {
                             </button>
                         </div>
                     </div>
+
+                    <Show when=move || show_verbose.get()>
+                        <div class="verbose-panel">
+                            <div class="verbose-head">
+                                <span>{move || format!("Verbose Diagnostics ({}, newest first)", debug_logs.get().len())}</span>
+                                <div class="verbose-actions">
+                                    <button class="btn" on:click=copy_verbose>{move || copy_label.get()}</button>
+                                    <button class="btn" on:click=move |_| debug_logs.set(Vec::new())>"Clear"</button>
+                                    <button class="btn" on:click=move |_| show_verbose.set(false)>"Close"</button>
+                                </div>
+                            </div>
+                            <div class="verbose-body">
+                                <For
+                                    each=move || debug_logs.get().into_iter().rev()
+                                    key=|e| e.id
+                                    children=move |e| {
+                                        let tag_cls = format!("verbose-tag tag-{}", e.tag);
+                                        view! {
+                                            <div class="verbose-row">
+                                                <span class="verbose-time">{e.time}</span>
+                                                <span class=tag_cls>{format!("[{}]", e.tag)}</span>
+                                                <span>{e.text}</span>
+                                            </div>
+                                        }
+                                    }
+                                />
+                            </div>
+                        </div>
+                    </Show>
 
                     <div class="messages">
                         <For

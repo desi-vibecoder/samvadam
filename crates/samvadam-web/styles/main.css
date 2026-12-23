@@ -343,6 +343,91 @@ html, body {
 }
 .qr-box svg { display: block; width: 100%; height: auto; }
 
+.topbar-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.verbose-btn {
+  appearance: none;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--text);
+  font-family: var(--mono);
+  font-size: 12px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  cursor: pointer;
+}
+.verbose-btn:hover { border-color: var(--sound); color: var(--sound); }
+.verbose-btn.active {
+  background: rgba(56, 189, 248, 0.14);
+  border-color: rgba(56, 189, 248, 0.55);
+  color: var(--sound);
+}
+
+.verbose-panel {
+  background: #080c11;
+  border-bottom: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  max-height: 220px;
+  font-family: var(--mono);
+}
+
+.verbose-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 12px;
+  border-bottom: 1px solid var(--border);
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.verbose-actions {
+  display: flex;
+  gap: 6px;
+}
+
+.verbose-actions .btn {
+  padding: 3px 8px;
+  font-size: 11px;
+}
+
+.verbose-body {
+  overflow-y: auto;
+  padding: 6px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 11px;
+  line-height: 1.4;
+}
+
+.verbose-row {
+  word-break: break-word;
+  color: var(--text);
+}
+.verbose-time { color: var(--muted); margin-right: 6px; }
+.verbose-tag {
+  display: inline-block;
+  min-width: 52px;
+  margin-right: 6px;
+  font-weight: 700;
+  color: var(--sound);
+}
+.verbose-tag.tag-TX { color: var(--accent); }
+.verbose-tag.tag-RX { color: #38bdf8; }
+.verbose-tag.tag-AUDIO { color: #fbbf24; }
+.verbose-tag.tag-ROUTER { color: #c084fc; }
+.verbose-tag.tag-WIFI { color: #a78bfa; }
+.verbose-tag.tag-BLE { color: #60a5fa; }
+.verbose-tag.tag-ERR { color: #fb7185; }
+.verbose-tag.tag-SYS { color: var(--muted); }
+
 @media (max-width: 780px) {
   .main-grid {
     grid-template-columns: 1fr;
@@ -357,5 +442,8 @@ html, body {
   }
   .sound-stat {
     max-width: 100%;
+  }
+  .verbose-panel {
+    max-height: 190px;
   }
 }
