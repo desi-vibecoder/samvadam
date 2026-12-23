@@ -19,12 +19,18 @@ const WAKE_SYMBOLS: usize = 6;
 /// Every tone of every group appears twice, so the receiver can measure how loud each one arrives.
 const SYNC: [u8; 8] = [0x1B, 0xC6, 0x6C, 0xB1, 0xE4, 0x39, 0x93, 0x4E];
 /// The length byte is sent as two Hamming codewords, three times over.
-const HEADER_SYMBOLS: usize = 6;
-const MAX_PAYLOAD: usize = 240;
+pub(super) const HEADER_SYMBOLS: usize = 6;
+pub(super) const MAX_PAYLOAD: usize = 240;
 const MAX_BLOCK_DATA: usize = 120;
 
 fn symbol_samples(sample_rate: f32) -> usize {
     (sample_rate * SYMBOL_MS / 1000.0).round() as usize
+}
+
+pub(super) fn encode_header(len: u8) -> [u8; HEADER_SYMBOLS] {
+    let lo = hamming84_encode_nibble(len & 0x0F);
+    let hi = hamming84_encode_nibble(len >> 4);
+    [lo, hi, lo, hi, lo, hi]
 }
 
 /// Data bytes of each Reed-Solomon block and the parity bytes added to every block.
@@ -37,7 +43,7 @@ fn block_layout(total: usize) -> (Vec<usize>, usize) {
     (sizes, parity)
 }
 
-fn encode_body(payload: &[u8]) -> Vec<u8> {
+pub(super) fn encode_body(payload: &[u8]) -> Vec<u8> {
     let mut data = payload.to_vec();
     data.extend_from_slice(&crc16(payload).to_be_bytes());
     let (sizes, parity) = block_layout(data.len());
@@ -57,14 +63,14 @@ fn encode_body(payload: &[u8]) -> Vec<u8> {
     out
 }
 
-fn body_symbols(payload_len: usize) -> usize {
+pub(super) fn body_symbols(payload_len: usize) -> usize {
     let (sizes, parity) = block_layout(payload_len + 2);
     payload_len + 2 + sizes.len() * parity
 }
 
 /// `quality` is how clearly each byte was heard. If plain decoding fails, the least clear bytes
 /// are treated as missing, which Reed-Solomon can repair at half the cost of an unknown error.
-fn decode_body(payload_len: usize, bytes: &[u8], quality: &[f32]) -> Option<Vec<u8>> {
+pub(super) fn decode_body(payload_len: usize, bytes: &[u8], quality: &[f32]) -> Option<Vec<u8>> {
     let (sizes, parity) = block_layout(payload_len + 2);
     let mut blocks: Vec<Vec<(u8, f32)>> = vec![Vec::new(); sizes.len()];
     let mut it = bytes.iter().copied().zip(quality.iter().copied());
@@ -96,10 +102,7 @@ pub fn modulate(sample_rate: f32, data: &[u8]) -> Vec<f32> {
     let payload = &data[..data.len().min(MAX_PAYLOAD)];
     let len = payload.len() as u8;
     let mut symbols = SYNC.to_vec();
-    for _ in 0..HEADER_SYMBOLS / 2 {
-        symbols.push(hamming84_encode_nibble(len & 0x0F));
-        symbols.push(hamming84_encode_nibble(len >> 4));
-    }
+    symbols.extend_from_slice(&encode_header(len));
     symbols.extend(encode_body(payload));
 
     let n = symbol_samples(sample_rate);
@@ -393,7 +396,7 @@ impl FastDemodulator {
     }
 }
 
-fn decode_header(symbols: &[u8]) -> Option<usize> {
+pub(super) fn decode_header(symbols: &[u8]) -> Option<usize> {
     let vote = |i: usize| {
         let (a, b, c) = (symbols[i], symbols[i + 2], symbols[i + 4]);
         hamming84_decode_nibble(a & b | a & c | b & c)

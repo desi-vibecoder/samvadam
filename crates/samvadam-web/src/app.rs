@@ -599,12 +599,32 @@ impl EngineHandles {
                 TransportKind::Sound => {
                     #[cfg(target_arch = "wasm32")]
                     let _ = js_bridge::audio_sample_rate();
-                    let qlen = {
+                    let is_announce = Packet::decode(&frame.bytes)
+                        .is_ok_and(|p| p.msg_type == samvadam_core::MessageType::Announce);
+                    let (qlen, replaced) = {
                         let mut q = self.sound_queue.lock().unwrap();
-                        q.push(frame.bytes);
-                        q.len()
+                        let replaced = if is_announce {
+                            q.replace_matching(frame.bytes, |existing| {
+                                Packet::decode(existing).is_ok_and(|p| {
+                                    p.msg_type == samvadam_core::MessageType::Announce
+                                })
+                            })
+                        } else {
+                            q.push(frame.bytes);
+                            0
+                        };
+                        (q.len(), replaced)
                     };
-                    self.vlog("TX", format!("queued SND {summary} (q={qlen})"));
+                    if replaced > 0 {
+                        self.vlog(
+                            "TX",
+                            format!(
+                                "queued SND {summary} (replaced {replaced} stale announce, q={qlen})"
+                            ),
+                        );
+                    } else {
+                        self.vlog("TX", format!("queued SND {summary} (q={qlen})"));
+                    }
                 }
                 TransportKind::Wifi => {
                     #[cfg(target_arch = "wasm32")]
@@ -890,9 +910,14 @@ pub fn App() -> impl IntoView {
                 move || {
                     rounds.set(rounds.get() + 1);
                     let due = rounds.get() % (SOUND_ANNOUNCE_SECS / SOUND_ANNOUNCE_ALONE_SECS) == 0;
+                    let idle = {
+                        let q = h.sound_queue.lock().unwrap();
+                        q.is_empty() && !q.is_playing(js_sys::Date::now())
+                    };
                     if (due || h.peers.get_untracked().is_empty())
                         && h.mic_listening.get_untracked()
-                        && h.sound_queue.lock().unwrap().is_empty()
+                        && idle
+                        && !js_bridge::audio_is_tx_active()
                     {
                         h.send_announce_on(&[TransportKind::Sound]);
                     }
@@ -1024,7 +1049,9 @@ pub fn App() -> impl IntoView {
             AcousticProfile::Audible => {
                 "Audible 4x4 MFSK (1.05-3.7 kHz), slower, for loud or echoing rooms"
             }
-            AcousticProfile::Ultrasonic => "Ultrasonic 4-FSK (16.1-17.6 kHz)",
+            AcousticProfile::Ultrasonic => {
+                "Ultrasonic 4-FSK (16.1-17.6 kHz, slower; depends on mic HF response — Fast is recommended)"
+            }
         };
         h_prof.vlog("AUDIO", format!("TX audio profile -> {next:?}"));
         h_prof.push_system(format!(

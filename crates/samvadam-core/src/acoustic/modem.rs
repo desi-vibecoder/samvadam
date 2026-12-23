@@ -1,7 +1,14 @@
 use super::ecc::{crc16, decode_bytes_fec, encode_bytes_fec, hamming84_decode_nibble};
-use super::fast::FastDemodulator;
+use super::fast::{self, FastDemodulator};
 use serde::{Deserialize, Serialize};
 use std::f32::consts::PI;
+
+/// Gray code for 2-bit symbols (an involution: 0↔0, 1↔1, 2↔3, 3↔2) so adjacent 4-FSK
+/// tones differ by only one bit.
+#[inline]
+fn gray2(v: u8) -> u8 {
+    v ^ (v >> 1)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum AcousticProfile {
@@ -11,8 +18,9 @@ pub enum AcousticProfile {
     Audible,
     /// Four tone groups at once with Reed-Solomon coding, about 3x faster (see `fast.rs`).
     Fast,
-    /// Near-ultrasonic 4-FSK (2 bits/symbol): [16100, 16600, 17100, 17600] Hz (Wake 15500 Hz),
-    /// 14 ms symbols — within standard 44.1/48 kHz phone & laptop mic/speaker passbands.
+    /// Near-ultrasonic Gray-coded 4-FSK (2 bits/symbol) with Reed-Solomon coding:
+    /// [16100, 16600, 17100, 17600] Hz (Wake 15500 Hz), 14 ms symbols — within standard
+    /// 44.1/48 kHz phone & laptop mic/speaker passbands.
     Ultrasonic,
 }
 
@@ -91,8 +99,8 @@ impl AcousticConfig {
             AcousticProfile::Audible | AcousticProfile::Fast => {
                 &[0x0, 0xF, 0x9, 0x6, 0xC, 0x3, 0x5, 0xA]
             }
-            // 2-bit symbols 0..4 each appear 2x
-            AcousticProfile::Ultrasonic => &[0, 3, 1, 2, 3, 0, 2, 1],
+            // 2-bit symbols 0..4 each appear 2x (distinct from legacy Hamming framing)
+            AcousticProfile::Ultrasonic => &[0, 3, 2, 1, 3, 0, 1, 2],
         }
     }
 }
@@ -130,27 +138,34 @@ impl AcousticModulator {
         if self.config.profile == AcousticProfile::Fast {
             return super::fast::modulate(self.config.sample_rate, data);
         }
-        let len = data.len().min(240);
+        let is_ult = self.config.profile == AcousticProfile::Ultrasonic;
+        let len = data.len().min(fast::MAX_PAYLOAD);
         let payload = &data[..len];
-        let crc = crc16(payload);
 
-        let mut frame = Vec::with_capacity(1 + len + 2);
-        frame.push(len as u8);
-        frame.extend_from_slice(payload);
-        frame.extend_from_slice(&crc.to_be_bytes());
-
-        let fec = encode_bytes_fec(&frame);
+        let wire_bytes = if is_ult {
+            let mut v = Vec::with_capacity(fast::HEADER_SYMBOLS + fast::body_symbols(len));
+            v.extend_from_slice(&fast::encode_header(len as u8));
+            v.extend(fast::encode_body(payload));
+            v
+        } else {
+            let crc = crc16(payload);
+            let mut frame = Vec::with_capacity(1 + len + 2);
+            frame.push(len as u8);
+            frame.extend_from_slice(payload);
+            frame.extend_from_slice(&crc.to_be_bytes());
+            encode_bytes_fec(&frame)
+        };
         let bps = self.config.bits_per_symbol();
         let mask = (1u8 << bps) - 1;
         let syms_per_byte = 8 / bps;
 
         let mut symbols =
-            Vec::with_capacity(self.config.sync_pattern().len() + fec.len() * syms_per_byte);
+            Vec::with_capacity(self.config.sync_pattern().len() + wire_bytes.len() * syms_per_byte);
         symbols.extend_from_slice(self.config.sync_pattern());
-        for byte in fec {
+        for byte in wire_bytes {
             for s in 0..syms_per_byte {
                 let sym = (byte >> (s * bps)) & mask;
-                symbols.push(sym);
+                symbols.push(if is_ult { gray2(sym) } else { sym });
             }
         }
 
@@ -381,12 +396,15 @@ impl AcousticDemodulator {
                     }
                 }
                 DemodState::CollectFrame { start_offset } => {
+                    let is_ult = self.config.profile == AcousticProfile::Ultrasonic;
                     let sync_len = self.config.sync_pattern().len();
                     let bps = self.config.bits_per_symbol();
                     let syms_per_byte = 8 / bps;
-                    // Wait until the entire sync search window (6 symbols) plus sync and 2 length FEC bytes fit.
-                    let min_samples =
-                        start_offset + (6 + sync_len + syms_per_byte * 2) * sym_n + sym_n / 2;
+                    let header_bytes = if is_ult { fast::HEADER_SYMBOLS } else { 2 };
+                    // Wait until the entire sync search window (6 symbols) plus sync and header bytes fit.
+                    let min_samples = start_offset
+                        + (6 + sync_len + syms_per_byte * header_bytes) * sym_n
+                        + sym_n / 2;
                     if self.buf.len() < min_samples {
                         break;
                     }
@@ -402,29 +420,50 @@ impl AcousticDemodulator {
 
                     self.stats.sync_hits += 1;
                     let data_start = aligned + sync_len * sym_n;
-                    let b0 = self.decode_byte_at(data_start, &eq);
-                    let b1 = self.decode_byte_at(data_start + syms_per_byte * sym_n, &eq);
-                    let (lo, e0) = hamming84_decode_nibble(b0);
-                    let (hi, e1) = hamming84_decode_nibble(b1);
-                    if e0 || e1 {
-                        self.stats.fec_errors += 1;
-                        self.stats.last_event = "Header FEC error".into();
-                        self.scan_pos = data_start + sym_n;
-                        self.state = DemodState::WaitWake {
-                            consecutive_hits: 0,
-                        };
-                        continue;
-                    }
-                    let payload_len = (lo | (hi << 4)) as usize;
-                    if payload_len == 0 || payload_len > 240 {
-                        self.stats.fec_errors += 1;
-                        self.stats.last_event = format!("Invalid len {payload_len}");
-                        self.scan_pos = data_start + sym_n;
-                        self.state = DemodState::WaitWake {
-                            consecutive_hits: 0,
-                        };
-                        continue;
-                    }
+                    let payload_len = if is_ult {
+                        let mut hdr = [0u8; fast::HEADER_SYMBOLS];
+                        for (i, slot) in hdr.iter_mut().enumerate() {
+                            *slot =
+                                self.decode_byte_at(data_start + i * syms_per_byte * sym_n, &eq);
+                        }
+                        match fast::decode_header(&hdr) {
+                            Some(len) => len,
+                            None => {
+                                self.stats.fec_errors += 1;
+                                self.stats.last_event = "Header FEC error".into();
+                                self.scan_pos = data_start + sym_n;
+                                self.state = DemodState::WaitWake {
+                                    consecutive_hits: 0,
+                                };
+                                continue;
+                            }
+                        }
+                    } else {
+                        let b0 = self.decode_byte_at(data_start, &eq);
+                        let b1 = self.decode_byte_at(data_start + syms_per_byte * sym_n, &eq);
+                        let (lo, e0) = hamming84_decode_nibble(b0);
+                        let (hi, e1) = hamming84_decode_nibble(b1);
+                        if e0 || e1 {
+                            self.stats.fec_errors += 1;
+                            self.stats.last_event = "Header FEC error".into();
+                            self.scan_pos = data_start + sym_n;
+                            self.state = DemodState::WaitWake {
+                                consecutive_hits: 0,
+                            };
+                            continue;
+                        }
+                        let len = (lo | (hi << 4)) as usize;
+                        if len == 0 || len > fast::MAX_PAYLOAD {
+                            self.stats.fec_errors += 1;
+                            self.stats.last_event = format!("Invalid len {len}");
+                            self.scan_pos = data_start + sym_n;
+                            self.state = DemodState::WaitWake {
+                                consecutive_hits: 0,
+                            };
+                            continue;
+                        }
+                        len
+                    };
 
                     self.scan_pos = data_start;
                     self.state = DemodState::CollectBody {
@@ -438,11 +477,16 @@ impl AcousticDemodulator {
                     payload_len,
                     eq,
                 } => {
+                    let is_ult = self.config.profile == AcousticProfile::Ultrasonic;
                     let bps = self.config.bits_per_symbol();
                     let syms_per_byte = 8 / bps;
                     let total_raw_bytes = 1 + payload_len + 2;
-                    let total_fec_bytes = total_raw_bytes * 2;
-                    let total_data_syms = total_fec_bytes * syms_per_byte;
+                    let total_wire_bytes = if is_ult {
+                        fast::HEADER_SYMBOLS + fast::body_symbols(payload_len)
+                    } else {
+                        total_raw_bytes * 2
+                    };
+                    let total_data_syms = total_wire_bytes * syms_per_byte;
                     let margin = sym_n / 2;
                     let frame_end_needed = data_start + total_data_syms * sym_n + margin;
                     if self.buf.len() < frame_end_needed {
@@ -451,11 +495,12 @@ impl AcousticDemodulator {
 
                     // Decode all symbols with damped symbol-clock PLL tracking + per-tone equalization
                     let mut syms = Vec::with_capacity(total_data_syms);
+                    let mut quals = Vec::with_capacity(total_data_syms);
                     let mut cur_pos = data_start as isize;
                     let delta = (sym_n / 12).max(2) as isize;
                     for _ in 0..total_data_syms {
                         let center_off = cur_pos.max(0) as usize;
-                        let (sym, q_center) = self.decode_symbol_scored(center_off, &eq);
+                        let (raw_sym, q_center) = self.decode_symbol_scored(center_off, &eq);
                         let left_off = (cur_pos - delta).max(0) as usize;
                         let right_off = (cur_pos + delta).max(0) as usize;
                         let (_, q_left) = self.decode_symbol_scored(left_off, &eq);
@@ -465,38 +510,84 @@ impl AcousticDemodulator {
                         } else if q_right > q_center * 1.04 && q_right > q_left {
                             cur_pos += delta / 3;
                         }
-                        syms.push(sym);
+                        syms.push(if is_ult { gray2(raw_sym) } else { raw_sym });
+                        quals.push(q_center);
                         cur_pos += sym_n as isize;
                     }
 
-                    let mut fec_bytes = Vec::with_capacity(total_fec_bytes);
-                    for chunk in syms.chunks_exact(syms_per_byte) {
-                        let mut val = 0u8;
-                        for (s_idx, &sym) in chunk.iter().enumerate() {
-                            val |= sym << (s_idx * bps);
-                        }
-                        fec_bytes.push(val);
-                    }
-
-                    if let Some(decoded) = decode_bytes_fec(&fec_bytes) {
-                        if decoded.len() == total_raw_bytes {
-                            let payload = &decoded[1..1 + payload_len];
-                            let got_crc = u16::from_be_bytes([
-                                decoded[1 + payload_len],
-                                decoded[2 + payload_len],
-                            ]);
-                            if crc16(payload) == got_crc {
-                                self.stats.frames_ok += 1;
-                                self.stats.last_event = format!("RX {payload_len}B OK");
-                                frames.push(payload.to_vec());
-                            } else {
-                                self.stats.crc_errors += 1;
-                                self.stats.last_event = format!("CRC mismatch ({payload_len}B)");
+                    if is_ult {
+                        let body_cap = total_wire_bytes - fast::HEADER_SYMBOLS;
+                        let mut body_bytes = Vec::with_capacity(body_cap);
+                        let mut body_qual = Vec::with_capacity(body_cap);
+                        for (sym_chunk, q_chunk) in syms
+                            .chunks_exact(syms_per_byte)
+                            .zip(quals.chunks_exact(syms_per_byte))
+                            .skip(fast::HEADER_SYMBOLS)
+                        {
+                            let mut val = 0u8;
+                            let mut min_q = 1.0f32;
+                            for (s_idx, (&sym, &q)) in sym_chunk.iter().zip(q_chunk).enumerate() {
+                                val |= sym << (s_idx * bps);
+                                min_q = min_q.min(q);
                             }
+                            body_bytes.push(val);
+                            body_qual.push(min_q);
+                        }
+                        if let Some(payload) = fast::decode_body(payload_len, &body_bytes, &body_qual)
+                        {
+                            self.stats.frames_ok += 1;
+                            self.stats.last_event = format!("RX {payload_len}B OK");
+                            frames.push(payload);
+                        } else {
+                            let min_q = body_qual.iter().copied().fold(1.0f32, f32::min);
+                            let avg_q = if body_qual.is_empty() {
+                                0.0
+                            } else {
+                                body_qual.iter().sum::<f32>() / body_qual.len() as f32
+                            };
+                            self.stats.crc_errors += 1;
+                            self.stats.last_event = format!(
+                                "RS failed ({payload_len}B, min_q={min_q:.2}, avg_q={avg_q:.2})"
+                            );
                         }
                     } else {
-                        self.stats.fec_errors += 1;
-                        self.stats.last_event = format!("FEC double-bit error ({payload_len}B)");
+                        let mut fec_bytes = Vec::with_capacity(total_wire_bytes);
+                        for chunk in syms.chunks_exact(syms_per_byte) {
+                            let mut val = 0u8;
+                            for (s_idx, &sym) in chunk.iter().enumerate() {
+                                val |= sym << (s_idx * bps);
+                            }
+                            fec_bytes.push(val);
+                        }
+
+                        if let Some(decoded) = decode_bytes_fec(&fec_bytes) {
+                            if decoded.len() == total_raw_bytes {
+                                let payload = &decoded[1..1 + payload_len];
+                                let got_crc = u16::from_be_bytes([
+                                    decoded[1 + payload_len],
+                                    decoded[2 + payload_len],
+                                ]);
+                                if crc16(payload) == got_crc {
+                                    self.stats.frames_ok += 1;
+                                    self.stats.last_event = format!("RX {payload_len}B OK");
+                                    frames.push(payload.to_vec());
+                                } else {
+                                    self.stats.crc_errors += 1;
+                                    self.stats.last_event =
+                                        format!("CRC mismatch ({payload_len}B)");
+                                }
+                            }
+                        } else {
+                            let bad = fec_bytes
+                                .iter()
+                                .filter(|&&b| hamming84_decode_nibble(b).1)
+                                .count();
+                            self.stats.fec_errors += 1;
+                            self.stats.last_event = format!(
+                                "FEC err ({payload_len}B: {bad}/{} nibbles)",
+                                fec_bytes.len()
+                            );
+                        }
                     }
 
                     self.scan_pos = (cur_pos.max(0) as usize).min(self.buf.len());
@@ -718,12 +809,14 @@ impl AcousticDemodulator {
     }
 
     fn decode_byte_at(&self, offset: usize, eq: &ToneEq) -> u8 {
+        let is_ult = self.config.profile == AcousticProfile::Ultrasonic;
         let bps = self.config.bits_per_symbol();
         let syms_per_byte = 8 / bps;
         let sym_n = self.config.symbol_samples();
         let mut val = 0u8;
         for s in 0..syms_per_byte {
-            let (sym, _) = self.decode_symbol_scored(offset + s * sym_n, eq);
+            let (raw, _) = self.decode_symbol_scored(offset + s * sym_n, eq);
+            let sym = if is_ult { gray2(raw) } else { raw };
             val |= sym << (s * bps);
         }
         val
@@ -981,5 +1074,63 @@ mod tests {
         assert!(!dual.is_receiving(), "stats: {:?}", dual.stats_summary());
         assert_eq!(dual.ultrasonic.stats.sync_hits, 0);
         assert_eq!(dual.audible.stats.sync_hits, 0);
+    }
+
+    #[test]
+    fn ultrasonic_sync_uses_every_tone_twice() {
+        let cfg = AcousticConfig::new(48_000.0, AcousticProfile::Ultrasonic);
+        let sync = cfg.sync_pattern();
+        assert_eq!(sync.len(), 8);
+        for tone in 0..4u8 {
+            assert_eq!(
+                sync.iter().filter(|&&s| s == tone).count(),
+                2,
+                "tone {tone} count in {sync:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn ultrasonic_recovers_from_burst_dropout_and_rolloff() {
+        let tx_cfg = AcousticConfig::new(48_000.0, AcousticProfile::Ultrasonic);
+        let sym_n = tx_cfg.symbol_samples();
+        let modulator = AcousticModulator::new(tx_cfg);
+        let mut dual = DualAcousticDemodulator::new(48_000.0);
+
+        let payload: Vec<u8> = (0..158u8)
+            .map(|i| i.wrapping_mul(13).wrapping_add(7))
+            .collect();
+        let mut pcm = modulator.modulate(&payload);
+
+        // Simulate a continuous ~30-symbol dropout (~420 ms) mid-frame: impossible for legacy
+        // Hamming(8,4) but recoverable via RS + interleaving + soft erasures.
+        let drop_start = (2 + 6 + 8 + 24 + 120) * sym_n;
+        let drop_end = drop_start + 30 * sym_n;
+        for s in &mut pcm[drop_start..drop_end] {
+            *s = 0.0;
+        }
+
+        // Apply quiet 0.04x mic, 1st-order HF low-pass rolloff, and 0.25% clock drift.
+        let drift = 1.0025f32;
+        let out_len = ((pcm.len() as f32) / drift) as usize;
+        let mut stream = vec![0.0f32; 900];
+        let mut prev = 0.0f32;
+        for i in 0..out_len {
+            let pos = i as f32 * drift;
+            let idx = pos.floor() as usize;
+            let frac = pos - idx as f32;
+            let s = pcm[idx] + (*pcm.get(idx + 1).unwrap_or(&0.0) - pcm[idx]) * frac;
+            prev = 0.65 * prev + 0.35 * (s * 0.04);
+            stream.push(prev);
+        }
+        stream.extend(vec![0.0f32; 800]);
+
+        let mut decoded = Vec::new();
+        for chunk in stream.chunks(1024) {
+            decoded.extend(dual.feed(chunk));
+        }
+        assert_eq!(decoded.len(), 1, "ult stats: {:?}", dual.ultrasonic.stats);
+        assert_eq!(dual.ultrasonic.stats.sync_hits, 1);
+        assert_eq!(decoded[0], payload);
     }
 }
