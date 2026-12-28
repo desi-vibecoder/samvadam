@@ -1,5 +1,7 @@
 # Samvadam
 
+> **Work in Progress** — This project is under active development. Features and protocols may change or break as they are tested and refined.
+
 A Rust-based, decentralized, offline-first messaging application inspired by [permissionlesstech/bitchat](https://github.com/permissionlesstech/bitchat), deployable directly to **GitHub Pages** as an offline-capable Rust + WASM PWA (`samvadam-web`) with an optional native Rust mesh node (`samvadam-node`).
 
 ## Features
